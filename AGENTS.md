@@ -122,6 +122,36 @@ Prerequisites and gotchas:
 - If the build fails with `unable to read $HOME`, the environment is missing
   `HOME`; prefix the command with `HOME=/home/<user>`.
 
+## Continuous integration
+
+Two independent workflows, so that the container image build is not on the
+critical path of every test run:
+
+| Workflow | Triggers | What it does |
+| --- | --- | --- |
+| `hosted-pure-workflow.yml` | every push and pull request | Configures once (vcpkg `x-gha` binary cache + `actions/cache` for the vcpkg checkout), checks formatting, builds Release and runs `ctest --preset test-native-release`. No containers, no Ansible, no vault. |
+| `container-image.yml` | commits to `main`, `workflow_dispatch` | Builds the `Containerfile` with `podman build` (no docker), checks that the runtime stage can load the binary, then runs `ctest --preset test-release -R '^integration$'`, which deploys through `ansible/playbooks/deploy-local-test.yml` (migrations, seed data, quadlet services) and tests the real backend container. |
+
+Consequences worth knowing before editing either file:
+
+- The quadlet/systemd/Ansible deployment path only runs on `main`, after the
+  merge. A deployment that breaks is therefore fixed with a follow-up commit
+  rather than blocking every pull request.
+- The native build inside `container-image.yml` exists only to produce the
+  integration test binary; ctest drives the deployment, not the other way round.
+- The image is built twice in that workflow on purpose: the explicit
+  `podman build` populates buildah's layer cache, so the rebuild the playbook
+  performs (`vote_backend_rebuild_image: true`) is a cache hit instead of a
+  second compile of the dependency set.
+- The `Containerfile` dependency stage is fed by `vcpkg.json` and `ports/` only,
+  never by `src/`, `include/` or `tests/`. That is what keeps a source change from
+  recompiling drogon inside the image, and it is what a future registry cache
+  (`podman build --cache-to/--cache-from`) would restore. Moving a `COPY` of the
+  sources into that stage undoes it.
+- `VCPKG_BINARY_SOURCES` is set to `x-gha,read` outside the default branch on
+  purpose: a cache entry written by a `pull_request` run is scoped to
+  `refs/pull/<n>/merge` and can never be restored by another run.
+
 ## Version
 
 The project version is defined **once** in `CMakeLists.txt` via `project(vote-backend VERSION ...)`.

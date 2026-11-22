@@ -1,0 +1,142 @@
+# Builds the vote-backend container image with podman (no docker anywhere) and
+# then runs the integration suite against the real quadlet deployment.
+#
+# This is deliberately a separate workflow from hosted-pure-workflow.yml:
+#
+#   - hosted-pure-workflow.yml configures and builds natively and runs the whole
+#     suite through its container-free path (VOTE_BACKEND_NATIVE=1). No
+#     containers, no Ansible, no vault, no image build: that is what keeps it
+#     fast enough to run on every push and pull request.
+#   - this workflow owns the Containerfile and the deployment path. It runs on
+#     commits to main only (plus workflow_dispatch), because it builds an image
+#     and stands up a rootless podman/systemd stack.
+#
+# The image is built twice on purpose, and that is cheap: the explicit
+# `podman build` below populates buildah's layer cache on the runner, so the
+# rebuild that ansible/playbooks/deploy-local-test.yml performs (it keeps
+# vote_backend_rebuild_image: true) is a layer-cache hit rather than a second
+# compile of drogon and friends. The explicit build stays because it is the
+# step that fails with a readable message when the Containerfile itself breaks.
+#
+# The native build in the middle exists only to produce the integration test
+# binary: ctest drives the deployment, not the other way round.
+
+name: container-image
+on:
+  push:
+    branches:
+    - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Indicates the location of the vcpkg as a Git submodule of the project repository.
+  _VCPKG_: ${{ github.workspace }}/vcpkg
+  # vcpkg's Binary Caching feature, backed by the GitHub Action cache. One cache
+  # entry per package archive, all inside the repository's cache budget.
+  VCPKG_BINARY_SOURCES: ${{ github.ref == 'refs/heads/main' && 'clear;x-gha,readwrite' || 'clear;x-gha,read' }}
+
+jobs:
+  build-and-test:
+    name: build-and-test
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      # Set env vars needed for vcpkg to leverage the GitHub Action cache as a
+      # storage for Binary Caching.
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      - uses: lukka/get-cmake@latest
+
+      - name: Restore vcpkg
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env._VCPKG_ }}
+            !${{ env._VCPKG_ }}/buildtrees
+            !${{ env._VCPKG_ }}/packages
+            !${{ env._VCPKG_ }}/downloads
+            !${{ env._VCPKG_ }}/installed
+          key: |
+            vcpkg-${{ hashFiles( '.git/modules/vcpkg/HEAD' )}}
+          restore-keys: |
+            vcpkg-
+
+      # The integration test binary is what drives the deployment below, so the
+      # project has to be built natively first. Only the test binary is used;
+      # the rest comes along because it is one build.
+      - name: Restore from cache the dependencies and generate project files
+        run: |
+          cmake --preset ninja-multi-vcpkg
+
+      - name: Build (Release configuration)
+        run: |
+          cmake --build --preset ninja-vcpkg-release
+
+      - name: Resolve the image tag
+        # The tag the deployment uses: <vote_backend_image_name>:<version.txt>,
+        # where version.txt is written by the CMake configure step above.
+        id: tag
+        run: |
+          version="$(sed -n 's/^project(vote-backend VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt)"
+          test -n "$version"
+          echo "image=localhost/vote-backend:$version" >> "$GITHUB_OUTPUT"
+
+      - name: Build the container image
+        run: |
+          podman build --layers --file Containerfile --tag "${{ steps.tag.outputs.image }}" .
+
+      - name: Check the runtime stage
+        # A successful build says nothing about the runtime stage: a missing
+        # shared library (libpq/openssl) or a broken COPY --from only shows up
+        # when the binary is started.
+        run: |
+          image="${{ steps.tag.outputs.image }}"
+          podman run --rm --entrypoint sh "$image" -c 'test -x /usr/local/bin/vote-backend'
+          ldd_out="$(podman run --rm --entrypoint sh "$image" -c 'ldd /usr/local/bin/vote-backend')"
+          printf '%s\n' "$ldd_out"
+          if grep -q "not found" <<< "$ldd_out"; then
+            echo "::error::the runtime image is missing shared libraries"
+            exit 1
+          fi
+
+      # The integration fixture shells out to ansible-playbook, which installs
+      # the quadlets and drives the deployment.
+      - name: Install Ansible
+        uses: alex-oleshkevich/setup-ansible@v1.0.1
+        with:
+          version: "14.1.0"
+
+      - name: Create vault password file
+        run: |
+          umask 077
+          printf '%s\n' "$VAULT_SECRET_DEV" > "${HOME}/.ansible_vault_pass_dev"
+        env:
+          VAULT_SECRET_DEV: ${{ secrets.VAULT_SECRET_DEV }}
+
+      # Runs the `integration` test only: the unit tests and the container-free
+      # integration path are covered by hosted-pure-workflow.yml. Without
+      # VOTE_BACKEND_NATIVE the fixture deploys via
+      # ansible/playbooks/deploy-local-test.yml (migrations, seed data, quadlet
+      # services) and then runs the suite against the real backend container.
+      - name: Integration tests against the quadlet deployment
+        run: |
+          ctest --preset test-release -R '^integration$'
+
+      - name: Image summary
+        if: always()
+        run: podman image tree "${{ steps.tag.outputs.image }}" || true
