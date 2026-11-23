@@ -1721,6 +1721,42 @@ Json::Value submissionToJson(const drogon::orm::Row& row) {
   }
   return q;
 }
+
+// Serializes an answer_submissions row (joined with its question) to JSON. The
+// `question_text` and `language` columns come from the joined questions row, so
+// the review screens can render the question next to the proposed option
+// without an extra request per row.
+Json::Value answerSubmissionToJson(const drogon::orm::Row& row) {
+  Json::Value s;
+  s["id"] = Json::Value(static_cast<Json::Int64>(row["id"].as<long long>()));
+  s["question_id"] =
+      Json::Value(static_cast<Json::Int64>(row["question_id"].as<long long>()));
+  s["question_text"] = row["question_text"].as<std::string>();
+  s["text"] = row["text"].as<std::string>();
+  s["language"] = row["language"].as<std::string>();
+  if (!row["submission_status"].isNull()) {
+    s["submission_status"] = row["submission_status"].as<std::string>();
+  }
+  s["created_at"] = row["created_at"].as<std::string>();
+  if (!row["submitted_by"].isNull()) {
+    s["submitted_by"] = row["submitted_by"].as<std::string>();
+  }
+  if (!row["reviewed_by"].isNull()) {
+    s["reviewed_by"] = row["reviewed_by"].as<std::string>();
+  }
+  if (!row["reviewed_at"].isNull()) {
+    s["reviewed_at"] = row["reviewed_at"].as<std::string>();
+  }
+  return s;
+}
+
+// Columns shared by every query that returns answer submissions, with the
+// question's text and language joined in (`s` = answer_submissions,
+// `q` = questions).
+constexpr const char* kAnswerSubmissionColumns =
+    "s.id, s.question_id, q.text AS question_text, s.text, q.language, "
+    "s.submission_status, s.created_at, s.submitted_by, s.reviewed_by, "
+    "s.reviewed_at";
 }  // namespace
 
 void QuestionController::getMySubmissions(
@@ -2709,6 +2745,428 @@ void QuestionController::submitQuestion(
       [callbackPtr](const DrogonDbException& e) {
         LOG_ERROR << fmt::format(
             "QuestionController::submitQuestion category lookup failed: {}",
+            e.base().what());
+        Json::Value err;
+        err["error"] = "database error";
+        auto resp = HttpResponse::newHttpJsonResponse(err);
+        resp->setStatusCode(k500InternalServerError);
+        (*callbackPtr)(resp);
+      };
+}
+
+// --- Answer-option submission workflow --------------------------------------
+//
+// Mirrors the question submission workflow above: a user files a *pending*
+// submission, an admin approves (the option is appended to the question) or
+// rejects it. See DESIGN-answer-submission.md in the vote repository.
+
+void QuestionController::submitAnswerOption(
+    const HttpRequestPtr& req,
+    std::function<void(const HttpResponsePtr&)>&& callback, int questionId) {
+  auto jsonPtr = req->jsonObject();
+  if (!jsonPtr) {
+    Json::Value err;
+    err["error"] = "No json object is found in the request";
+    auto resp = HttpResponse::newHttpJsonResponse(err);
+    resp->setStatusCode(k400BadRequest);
+    callback(resp);
+    return;
+  }
+
+  // --- Validation -----------------------------------------------------------
+  // The proposed option is a single trimmed, non-empty text of at most 500
+  // characters. Nothing else is accepted: the question is fixed by the URL.
+  if (!(*jsonPtr).isMember("text") || !(*jsonPtr)["text"].isString()) {
+    Json::Value err;
+    err["error"] = "Field 'text' (string, non-empty) is required";
+    auto resp = HttpResponse::newHttpJsonResponse(err);
+    resp->setStatusCode(k400BadRequest);
+    callback(resp);
+    return;
+  }
+  const std::string text = trimText((*jsonPtr)["text"].asString());
+  if (text.empty()) {
+    Json::Value err;
+    err["error"] = "Field 'text' (string, non-empty) is required";
+    auto resp = HttpResponse::newHttpJsonResponse(err);
+    resp->setStatusCode(k400BadRequest);
+    callback(resp);
+    return;
+  }
+  constexpr size_t kMaxAnswerOptionLength = 500;
+  if (text.size() > kMaxAnswerOptionLength) {
+    Json::Value err;
+    err["error"] = "Field 'text' must be at most 500 characters";
+    auto resp = HttpResponse::newHttpJsonResponse(err);
+    resp->setStatusCode(k400BadRequest);
+    callback(resp);
+    return;
+  }
+
+  // The submitter is taken from the verified JWT, never from the request body.
+  std::string user_id = req->attributes()->get<std::string>("user_id");
+  if (user_id.empty()) {
+    Json::Value err;
+    err["error"] = "Unauthenticated";
+    auto resp = HttpResponse::newHttpJsonResponse(err);
+    resp->setStatusCode(k401Unauthorized);
+    callback(resp);
+    return;
+  }
+
+  auto dbClient = app().getDbClient();
+  auto callbackPtr =
+      std::make_shared<std::function<void(const HttpResponsePtr&)>>(
+          std::move(callback));
+  const int64_t qid = static_cast<int64_t>(questionId);
+
+  // The question must exist and be approved. Pending/rejected questions are
+  // hidden behind a 404, exactly like on the public read paths. The insert is
+  // a single statement (a data-modifying CTE over the checked question), so
+  // the lookup and the insert cannot drift apart.
+  *dbClient << "WITH checked AS ("
+               "    SELECT id, text, language FROM questions "
+               "    WHERE id = $1::bigint AND submission_status = 'approved'"
+               "), inserted AS ("
+               "    INSERT INTO answer_submissions "
+               "        (question_id, text, submission_status, submitted_by) "
+               "    SELECT id, $2::text, 'pending', $3::uuid FROM checked "
+               "    RETURNING id, question_id, text, submission_status, "
+               "              created_at, submitted_by, reviewed_by, "
+               "              reviewed_at"
+               ") "
+               "SELECT i.id, i.question_id, c.text AS question_text, i.text, "
+               "       c.language, i.submission_status, i.created_at, "
+               "       i.submitted_by, i.reviewed_by, i.reviewed_at "
+               "FROM inserted i JOIN checked c ON c.id = i.question_id"
+            << qid << text << user_id >>
+      [callbackPtr](const Result& r) {
+        if (r.empty()) {
+          Json::Value err;
+          err["error"] = "Question not found";
+          auto resp = HttpResponse::newHttpJsonResponse(err);
+          resp->setStatusCode(k404NotFound);
+          (*callbackPtr)(resp);
+          return;
+        }
+        auto resp =
+            HttpResponse::newHttpJsonResponse(answerSubmissionToJson(r[0]));
+        resp->setStatusCode(k201Created);
+        (*callbackPtr)(resp);
+      } >>
+      [callbackPtr](const DrogonDbException& e) {
+        LOG_ERROR << fmt::format(
+            "QuestionController::submitAnswerOption DB error: {}",
+            e.base().what());
+        Json::Value err;
+        err["error"] = "database error";
+        auto resp = HttpResponse::newHttpJsonResponse(err);
+        resp->setStatusCode(k500InternalServerError);
+        (*callbackPtr)(resp);
+      };
+}
+
+void QuestionController::getMyAnswerSubmissions(
+    const HttpRequestPtr& req,
+    std::function<void(const HttpResponsePtr&)>&& callback) {
+  std::string user_id = req->attributes()->get<std::string>("user_id");
+  if (user_id.empty()) {
+    Json::Value err;
+    err["error"] = "Unauthenticated";
+    auto resp = HttpResponse::newHttpJsonResponse(err);
+    resp->setStatusCode(k401Unauthorized);
+    callback(resp);
+    return;
+  }
+
+  auto dbClient = app().getDbClient();
+  auto callbackPtr =
+      std::make_shared<std::function<void(const HttpResponsePtr&)>>(
+          std::move(callback));
+
+  auto handle = [callbackPtr](const Result& r) {
+    Json::Value arr(Json::arrayValue);
+    for (const auto& row : r) {
+      arr.append(answerSubmissionToJson(row));
+    }
+    (*callbackPtr)(HttpResponse::newHttpJsonResponse(arr));
+  };
+  auto onError = [callbackPtr](const DrogonDbException& e) {
+    LOG_ERROR << fmt::format("getMyAnswerSubmissions DB error: {}",
+                             e.base().what());
+    Json::Value err;
+    err["error"] = "database error";
+    auto resp = HttpResponse::newHttpJsonResponse(err);
+    resp->setStatusCode(k500InternalServerError);
+    (*callbackPtr)(resp);
+  };
+
+  // Optional ?status=pending|approved|rejected filter; otherwise all of the
+  // caller's submissions are returned.
+  std::string status = req->getParameter("status");
+  const std::string base =
+      std::string("SELECT ") + kAnswerSubmissionColumns +
+      " FROM answer_submissions s JOIN questions q ON q.id = s.question_id "
+      "WHERE s.submitted_by = $1::uuid";
+  if (!status.empty() &&
+      (status == "pending" || status == "approved" || status == "rejected")) {
+    *dbClient << base +
+                     " AND s.submission_status = $2::text "
+                     "ORDER BY s.created_at DESC"
+              << user_id << status >>
+        handle >> onError;
+  } else {
+    *dbClient << base + " ORDER BY s.created_at DESC" << user_id >> handle >>
+        onError;
+  }
+}
+
+void QuestionController::listAnswerSubmissions(
+    const HttpRequestPtr& req,
+    std::function<void(const HttpResponsePtr&)>&& callback) {
+  auto dbClient = app().getDbClient();
+  auto callbackPtr =
+      std::make_shared<std::function<void(const HttpResponsePtr&)>>(
+          std::move(callback));
+
+  auto handle = [callbackPtr](const Result& r) {
+    Json::Value arr(Json::arrayValue);
+    for (const auto& row : r) {
+      arr.append(answerSubmissionToJson(row));
+    }
+    (*callbackPtr)(HttpResponse::newHttpJsonResponse(arr));
+  };
+  auto onError = [callbackPtr](const DrogonDbException& e) {
+    LOG_ERROR << fmt::format("listAnswerSubmissions DB error: {}",
+                             e.base().what());
+    Json::Value err;
+    err["error"] = "database error";
+    auto resp = HttpResponse::newHttpJsonResponse(err);
+    resp->setStatusCode(k500InternalServerError);
+    (*callbackPtr)(resp);
+  };
+
+  // Optional ?status=pending|rejected filter; otherwise the full review queue
+  // (everything that is not yet approved) is returned.
+  std::string status = req->getParameter("status");
+  if (!status.empty() && (status == "pending" || status == "rejected")) {
+    *dbClient << std::string("SELECT ") + kAnswerSubmissionColumns +
+                     " FROM answer_submissions s "
+                     "JOIN questions q ON q.id = s.question_id "
+                     "WHERE s.submission_status = $1::text "
+                     "ORDER BY s.created_at DESC"
+              << status >>
+        handle >> onError;
+  } else {
+    *dbClient << std::string("SELECT ") + kAnswerSubmissionColumns +
+                     " FROM answer_submissions s "
+                     "JOIN questions q ON q.id = s.question_id "
+                     "WHERE s.submission_status <> 'approved' "
+                     "ORDER BY s.created_at DESC" >>
+        handle >> onError;
+  }
+}
+
+void QuestionController::approveAnswerSubmission(
+    const HttpRequestPtr& req,
+    std::function<void(const HttpResponsePtr&)>&& callback, int submissionId) {
+  // Reviewed-by is taken from the verified admin JWT; clients cannot forge it.
+  std::string admin_id = req->attributes()->get<std::string>("user_id");
+
+  auto dbClient = app().getDbClient();
+  auto callbackPtr =
+      std::make_shared<std::function<void(const HttpResponsePtr&)>>(
+          std::move(callback));
+  const int64_t sid = static_cast<int64_t>(submissionId);
+
+  auto respondWithError = [callbackPtr](const std::string& message,
+                                        drogon::HttpStatusCode status) {
+    Json::Value err;
+    err["error"] = message;
+    auto resp = HttpResponse::newHttpJsonResponse(err);
+    resp->setStatusCode(status);
+    (*callbackPtr)(resp);
+  };
+
+  // The submission is looked up first (like the question approval does), then
+  // the writes happen in one transaction: the option is appended to the
+  // question's answer_options and the status flips, so an approved submission
+  // and a votable option can never drift apart. The pending guard in the
+  // UPDATE makes a concurrent review of the same submission a no-op (409).
+  *dbClient << std::string("SELECT ") + kAnswerSubmissionColumns +
+                   " FROM answer_submissions s "
+                   "JOIN questions q ON q.id = s.question_id "
+                   "WHERE s.id = $1::bigint"
+            << sid >>
+      [=](const Result& submission) {
+        if (submission.empty()) {
+          respondWithError("answer submission not found", k404NotFound);
+          return;
+        }
+        if (submission[0]["submission_status"].as<std::string>() != "pending") {
+          respondWithError("the submission has already been reviewed",
+                           k409Conflict);
+          return;
+        }
+
+        dbClient->newTransactionAsync(
+            [=](const std::shared_ptr<drogon::orm::Transaction>& trans) {
+              if (!trans) {
+                Json::Value err;
+                err["error"] = "database timeout";
+                auto resp = HttpResponse::newHttpJsonResponse(err);
+                resp->setStatusCode(k500InternalServerError);
+                (*callbackPtr)(resp);
+                return;
+              }
+
+              // 1. Append the proposed option to the question.
+              *trans << "INSERT INTO answer_options (question_id, text) "
+                        "VALUES ($1::bigint, $2::text)"
+                     << submission[0]["question_id"].as<long long>()
+                     << submission[0]["text"].as<std::string>() >>
+                  [=](const Result&) {
+                    // 2. Flip the status. The pending guard keeps a
+                    //    concurrent review from double-approving.
+                    *trans << "UPDATE answer_submissions "
+                              "SET submission_status = 'approved', "
+                              "    reviewed_by = $2::uuid, "
+                              "    reviewed_at = NOW() "
+                              "WHERE id = $1::bigint AND "
+                              "submission_status = 'pending' "
+                              "RETURNING submission_status, reviewed_by, "
+                              "          reviewed_at"
+                           << sid << admin_id >>
+                        [=](const Result& reviewed) {
+                          if (reviewed.empty()) {
+                            // A concurrent review flipped the status while
+                            // this transaction was waiting: roll the option
+                            // insert back and report the race.
+                            trans->rollback();
+                            respondWithError(
+                                "the submission has already been reviewed",
+                                k409Conflict);
+                            return;
+                          }
+                          auto body = answerSubmissionToJson(submission[0]);
+                          body["submission_status"] =
+                              reviewed[0]["submission_status"]
+                                  .as<std::string>();
+                          body["reviewed_by"] =
+                              reviewed[0]["reviewed_by"].as<std::string>();
+                          if (!reviewed[0]["reviewed_at"].isNull()) {
+                            body["reviewed_at"] =
+                                reviewed[0]["reviewed_at"].as<std::string>();
+                          }
+                          auto resp = HttpResponse::newHttpJsonResponse(body);
+                          trans->setCommitCallback(
+                              [=](bool) { (*callbackPtr)(resp); });
+                        } >>
+                        [=](const DrogonDbException& e) {
+                          trans->rollback();
+                          LOG_ERROR << fmt::format(
+                              "QuestionController::approveAnswerSubmission "
+                              "update failed: {}",
+                              e.base().what());
+                          Json::Value err;
+                          err["error"] = "database error";
+                          auto resp = HttpResponse::newHttpJsonResponse(err);
+                          resp->setStatusCode(k500InternalServerError);
+                          (*callbackPtr)(resp);
+                        };
+                  } >>
+                  [=](const DrogonDbException& e) {
+                    trans->rollback();
+                    LOG_ERROR << fmt::format(
+                        "QuestionController::approveAnswerSubmission "
+                        "answer_options insert failed: {}",
+                        e.base().what());
+                    Json::Value err;
+                    err["error"] = "database error";
+                    auto resp = HttpResponse::newHttpJsonResponse(err);
+                    resp->setStatusCode(k500InternalServerError);
+                    (*callbackPtr)(resp);
+                  };
+            });
+      } >>
+      [callbackPtr](const DrogonDbException& e) {
+        LOG_ERROR << fmt::format(
+            "QuestionController::approveAnswerSubmission lookup failed: {}",
+            e.base().what());
+        Json::Value err;
+        err["error"] = "database error";
+        auto resp = HttpResponse::newHttpJsonResponse(err);
+        resp->setStatusCode(k500InternalServerError);
+        (*callbackPtr)(resp);
+      };
+}
+
+void QuestionController::rejectAnswerSubmission(
+    const HttpRequestPtr& req,
+    std::function<void(const HttpResponsePtr&)>&& callback, int submissionId) {
+  std::string admin_id = req->attributes()->get<std::string>("user_id");
+
+  auto dbClient = app().getDbClient();
+  auto callbackPtr =
+      std::make_shared<std::function<void(const HttpResponsePtr&)>>(
+          std::move(callback));
+  const int64_t sid = static_cast<int64_t>(submissionId);
+
+  // Flip the status with a pending guard, joined with the question so the
+  // response is the full submission shape. A submission that is not pending
+  // anymore (or does not exist) updates no row; a follow-up lookup tells the
+  // two apart so the client gets 404 vs 409.
+  *dbClient << "UPDATE answer_submissions s "
+               "SET submission_status = 'rejected', "
+               "    reviewed_by = $2::uuid, "
+               "    reviewed_at = NOW() "
+               "FROM questions q "
+               "WHERE s.id = $1::bigint AND q.id = s.question_id AND "
+               "      s.submission_status = 'pending' "
+               "RETURNING s.id, s.question_id, q.text AS question_text, "
+               "          s.text, q.language, s.submission_status, "
+               "          s.created_at, s.submitted_by, s.reviewed_by, "
+               "          s.reviewed_at"
+            << sid << admin_id >>
+      [callbackPtr, dbClient, sid](const Result& r) {
+        if (!r.empty()) {
+          (*callbackPtr)(
+              HttpResponse::newHttpJsonResponse(answerSubmissionToJson(r[0])));
+          return;
+        }
+        // No row updated: either unknown id or already reviewed. Ask which,
+        // so the caller can tell a typo from a race.
+        *dbClient << "SELECT 1 FROM answer_submissions WHERE id = $1::bigint"
+                  << sid >>
+            [callbackPtr](const Result& exists) {
+              Json::Value err;
+              if (exists.empty()) {
+                err["error"] = "answer submission not found";
+                auto resp = HttpResponse::newHttpJsonResponse(err);
+                resp->setStatusCode(k404NotFound);
+                (*callbackPtr)(resp);
+                return;
+              }
+              err["error"] = "the submission has already been reviewed";
+              auto resp = HttpResponse::newHttpJsonResponse(err);
+              resp->setStatusCode(k409Conflict);
+              (*callbackPtr)(resp);
+            } >>
+            [callbackPtr](const DrogonDbException& e) {
+              LOG_ERROR << fmt::format(
+                  "QuestionController::rejectAnswerSubmission existence "
+                  "check failed: {}",
+                  e.base().what());
+              Json::Value err;
+              err["error"] = "database error";
+              auto resp = HttpResponse::newHttpJsonResponse(err);
+              resp->setStatusCode(k500InternalServerError);
+              (*callbackPtr)(resp);
+            };
+      } >>
+      [callbackPtr](const DrogonDbException& e) {
+        LOG_ERROR << fmt::format(
+            "QuestionController::rejectAnswerSubmission DB error: {}",
             e.base().what());
         Json::Value err;
         err["error"] = "database error";

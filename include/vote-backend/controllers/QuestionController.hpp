@@ -53,6 +53,25 @@ class QuestionController : public drogon::HttpController<QuestionController> {
   ADD_METHOD_TO(QuestionController::rejectQuestion,
                 "/admin/questions/{1}/reject", drogon::Post, drogon::Options,
                 "AdminAuthFilter");
+  // Answer-option submissions: a user proposes a new answer option for an
+  // existing (approved) question; an administrator approves it (the option is
+  // appended to the question and becomes votable) or rejects it. Mirrors the
+  // question submission workflow above.
+  ADD_METHOD_TO(QuestionController::submitAnswerOption,
+                "/questions/{1}/answer-submissions", drogon::Post,
+                drogon::Options, "JwtAuthFilter");
+  ADD_METHOD_TO(QuestionController::getMyAnswerSubmissions,
+                "/answer-submissions/mine", drogon::Get, drogon::Options,
+                "JwtAuthFilter");
+  ADD_METHOD_TO(QuestionController::listAnswerSubmissions,
+                "/admin/answer-submissions", drogon::Get, drogon::Options,
+                "AdminAuthFilter");
+  ADD_METHOD_TO(QuestionController::approveAnswerSubmission,
+                "/admin/answer-submissions/{1}/approve", drogon::Post,
+                drogon::Options, "AdminAuthFilter");
+  ADD_METHOD_TO(QuestionController::rejectAnswerSubmission,
+                "/admin/answer-submissions/{1}/reject", drogon::Post,
+                drogon::Options, "AdminAuthFilter");
   ADD_METHOD_TO(QuestionController::getAdminAnswerOptions,
                 "/admin/questions/{1}/answers", drogon::Get, drogon::Options,
                 "AdminAuthFilter");
@@ -129,6 +148,38 @@ class QuestionController : public drogon::HttpController<QuestionController> {
   void rejectQuestion(const drogon::HttpRequestPtr& req,
                       std::function<void(const drogon::HttpResponsePtr&)>&& cb,
                       int questionId);
+
+  // --- Answer-option submission workflow -----------------------------------
+  // POST /questions/{1}/answer-submissions: propose a new answer option for an
+  // approved question. Creates a *pending* submission owned by the caller; an
+  // admin approves it (the option is appended to the question's answer_options
+  // and becomes votable) or rejects it. The question must exist and be
+  // approved; pending/rejected questions are reported as not found.
+  void submitAnswerOption(
+      const drogon::HttpRequestPtr& req,
+      std::function<void(const drogon::HttpResponsePtr&)>&& cb, int questionId);
+  // GET /answer-submissions/mine: the authenticated user's own answer
+  // submissions (any status, optional ?status=pending|approved|rejected).
+  void getMyAnswerSubmissions(
+      const drogon::HttpRequestPtr& req,
+      std::function<void(const drogon::HttpResponsePtr&)>&& cb);
+  // GET /admin/answer-submissions: review queue of non-approved answer
+  // submissions (optional ?status=pending|rejected filter).
+  void listAnswerSubmissions(
+      const drogon::HttpRequestPtr& req,
+      std::function<void(const drogon::HttpResponsePtr&)>&& cb);
+  // POST /admin/answer-submissions/{1}/approve: append the proposed option to
+  // the question's answer_options and mark the submission as approved. Fails
+  // with 409 once the submission has been reviewed.
+  void approveAnswerSubmission(
+      const drogon::HttpRequestPtr& req,
+      std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+      int submissionId);
+  // POST /admin/answer-submissions/{1}/reject: mark a submission as rejected.
+  void rejectAnswerSubmission(
+      const drogon::HttpRequestPtr& req,
+      std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+      int submissionId);
   // GET /admin/questions/{1}/answers: answer options for any question, exposed
   // to administrators for submission review (no visibility restriction).
   void getAdminAnswerOptions(

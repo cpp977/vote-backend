@@ -11,6 +11,7 @@
       - vote_backend_db_maintenance_user is defined
       - vote_backend_db_maintenance_password is defined
       - vote_backend_rejected_questions_retention_days is defined
+      - vote_backend_rejected_answer_submissions_retention_days is defined
       - vote_backend_db_maintenance_schedule is defined
     fail_msg: >-
       db-maintenance role requires vote_backend_db_* variables to be set in

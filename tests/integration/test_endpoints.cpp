@@ -3990,3 +3990,327 @@ TEST_CASE(
     CHECK_FALSE(q.contains("answered"));
   }
 }
+
+// ---------------------------------------------------------------------------
+// Answer-option submissions: a user proposes a new answer option for an
+// existing (approved) question; an admin approves (the option is appended to
+// the question and becomes votable) or rejects it. Mirrors the question
+// submission workflow. See DESIGN-answer-submission.md in the vote repository.
+//
+// Question 3 ("Do you have an own car?", options Yes / No / I share one) is
+// the target: it is approved in the seed and no test before this block votes
+// as a *fresh* user on it.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("AnswerSubmission submit pending approve makes option votable") {
+  // A freshly registered user: the seeded Jim changes his password in the
+  // password-reset tests at the end of this file, so tests down here must not
+  // rely on his original credentials.
+  auto user_token = test_helpers::authenticate("127.0.0.1", 8848, "answeruser1",
+                                               "answeruser1@example.com");
+  auto admin_token =
+      test_helpers::login_only("127.0.0.1", 8848, "Admin", "12345678");
+
+  // 1. User proposes a new option for approved question 3 -> 201, pending,
+  //    the text is trimmed.
+  nlohmann::json body = {{"text", "  Sometimes  "}};
+  auto create = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848, "/questions/3/answer-submissions", body.dump(),
+      "application/json", user_token);
+  CHECK(create.status == 201);
+  CHECK(create.json_body["submission_status"] == "pending");
+  CHECK(create.json_body["question_id"] == 3);
+  CHECK(create.json_body["question_text"] == "Do you have an own car?");
+  CHECK(create.json_body["text"] == "Sometimes");
+  CHECK(create.json_body["language"] == "en");
+  CHECK(create.json_body.contains("submitted_by"));
+  CHECK(create.json_body["reviewed_by"].is_null());
+  CHECK(create.json_body["reviewed_at"].is_null());
+  const int sub_id = create.json_body["id"].get<int>();
+
+  // 2. Visible to the submitter via /answer-submissions/mine.
+  auto mine = test_helpers::http_request("GET", "127.0.0.1", 8848,
+                                         "/answer-submissions/mine", "",
+                                         "application/json", user_token);
+  CHECK(mine.status == 200);
+  bool in_mine = false;
+  for (const auto& s : mine.json_body) {
+    if (s["id"].get<int>() == sub_id && s["submission_status"] == "pending") {
+      in_mine = true;
+    }
+  }
+  CHECK(in_mine);
+
+  // 3. Visible in the admin review queue.
+  auto queue = test_helpers::http_request("GET", "127.0.0.1", 8848,
+                                          "/admin/answer-submissions", "",
+                                          "application/json", admin_token);
+  CHECK(queue.status == 200);
+  bool in_queue = false;
+  for (const auto& s : queue.json_body) {
+    if (s["id"].get<int>() == sub_id) in_queue = true;
+  }
+  CHECK(in_queue);
+
+  // 4. A regular user cannot approve (403 from AdminAuthFilter).
+  auto bad_approve = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848,
+      "/admin/answer-submissions/" + std::to_string(sub_id) + "/approve", "",
+      "application/json", user_token);
+  CHECK(bad_approve.status == 403);
+
+  // 5. Admin approves -> 200, status approved, reviewed_by filled in.
+  auto approve = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848,
+      "/admin/answer-submissions/" + std::to_string(sub_id) + "/approve", "",
+      "application/json", admin_token);
+  CHECK(approve.status == 200);
+  CHECK(approve.json_body["submission_status"] == "approved");
+  CHECK(approve.json_body["reviewed_by"].is_string());
+  CHECK_FALSE(approve.json_body["reviewed_at"].is_null());
+
+  // 6. The option is now publicly listed on the question.
+  auto answers = test_helpers::http_request(
+      "GET", "127.0.0.1", 8848, "/questions/3/answers", "", "application/json");
+  CHECK(answers.status == 200);
+  int new_answer_id = -1;
+  for (const auto& a : answers.json_body) {
+    if (a["text"] == "Sometimes") new_answer_id = a["id"].get<int>();
+  }
+  CHECK(new_answer_id > 0);
+
+  // 7. ... and votable: a fresh user (who has not answered question 3 yet)
+  //    votes for it -> 201.
+  auto voter_token = test_helpers::authenticate(
+      "127.0.0.1", 8848, "answervoter", "answervoter@example.com");
+  nlohmann::json vote = {{"answer_id", new_answer_id}};
+  auto voted = test_helpers::http_request("POST", "127.0.0.1", 8848,
+                                          "/questions/3/answer", vote.dump(),
+                                          "application/json", voter_token);
+  CHECK(voted.status == 201);
+  CHECK(voted.json_body["answer_id"] == new_answer_id);
+
+  // 8. The admin review queue reflects the review: the default queue (all
+  //    non-approved) and ?status=pending no longer contain the submission,
+  //    because it has been approved.
+  auto default_queue = test_helpers::http_request(
+      "GET", "127.0.0.1", 8848, "/admin/answer-submissions", "",
+      "application/json", admin_token);
+  CHECK(default_queue.status == 200);
+  bool in_default = false;
+  for (const auto& s : default_queue.json_body) {
+    if (s["id"].get<int>() == sub_id) in_default = true;
+  }
+  CHECK_FALSE(in_default);
+
+  auto pending_queue = test_helpers::http_request(
+      "GET", "127.0.0.1", 8848, "/admin/answer-submissions?status=pending", "",
+      "application/json", admin_token);
+  CHECK(pending_queue.status == 200);
+  bool in_pending = false;
+  for (const auto& s : pending_queue.json_body) {
+    if (s["id"].get<int>() == sub_id) in_pending = true;
+  }
+  CHECK_FALSE(in_pending);
+
+  // The submitter still sees it as approved via /answer-submissions/mine.
+  auto mine_approved = test_helpers::http_request(
+      "GET", "127.0.0.1", 8848, "/answer-submissions/mine?status=approved", "",
+      "application/json", user_token);
+  CHECK(mine_approved.status == 200);
+  bool in_mine_approved = false;
+  for (const auto& s : mine_approved.json_body) {
+    if (s["id"].get<int>() == sub_id && s["submission_status"] == "approved") {
+      in_mine_approved = true;
+    }
+  }
+  CHECK(in_mine_approved);
+}
+
+TEST_CASE("AnswerSubmission rejects invalid input") {
+  auto user_token = test_helpers::authenticate("127.0.0.1", 8848, "answeruser2",
+                                               "answeruser2@example.com");
+
+  // Missing text.
+  auto missing = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848, "/questions/3/answer-submissions", "{}",
+      "application/json", user_token);
+  CHECK(missing.status == 400);
+  CHECK(missing.json_body.contains("error"));
+
+  // Blank text (trimmed to nothing).
+  nlohmann::json blank = {{"text", "   "}};
+  auto blank_resp = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848, "/questions/3/answer-submissions",
+      blank.dump(), "application/json", user_token);
+  CHECK(blank_resp.status == 400);
+
+  // Text that is not a string.
+  nlohmann::json wrong_type = {{"text", 42}};
+  auto wrong_type_resp = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848, "/questions/3/answer-submissions",
+      wrong_type.dump(), "application/json", user_token);
+  CHECK(wrong_type_resp.status == 400);
+
+  // Text longer than 500 characters.
+  nlohmann::json too_long = {{"text", std::string(501, 'x')}};
+  auto too_long_resp = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848, "/questions/3/answer-submissions",
+      too_long.dump(), "application/json", user_token);
+  CHECK(too_long_resp.status == 400);
+
+  // No JSON body at all.
+  auto no_json = test_helpers::http_request("POST", "127.0.0.1", 8848,
+                                            "/questions/3/answer-submissions",
+                                            "", "application/json", user_token);
+  CHECK(no_json.status == 400);
+}
+
+TEST_CASE("AnswerSubmission to unknown or unapproved question is 404") {
+  auto user_token = test_helpers::authenticate("127.0.0.1", 8848, "answeruser3",
+                                               "answeruser3@example.com");
+
+  // Unknown question.
+  nlohmann::json body = {{"text", "An option"}};
+  auto unknown = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848, "/questions/999999/answer-submissions",
+      body.dump(), "application/json", user_token);
+  CHECK(unknown.status == 404);
+  CHECK(unknown.json_body.contains("error"));
+
+  // A pending question: proposals are only possible for approved questions.
+  nlohmann::json question = {{"text", "Should we add answer proposals?"},
+                             {"category_id", 1},
+                             {"language", "en"}};
+  auto create = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848, "/questions/submissions", question.dump(),
+      "application/json", user_token);
+  CHECK(create.status == 201);
+  const int pending_id = create.json_body["id"].get<int>();
+
+  auto to_pending = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848,
+      "/questions/" + std::to_string(pending_id) + "/answer-submissions",
+      body.dump(), "application/json", user_token);
+  CHECK(to_pending.status == 404);
+}
+
+TEST_CASE("AnswerSubmission requires authentication") {
+  nlohmann::json body = {{"text", "An option"}};
+
+  auto submit = test_helpers::http_request("POST", "127.0.0.1", 8848,
+                                           "/questions/3/answer-submissions",
+                                           body.dump(), "application/json", "");
+  CHECK(submit.status == 401);
+
+  auto mine = test_helpers::http_request("GET", "127.0.0.1", 8848,
+                                         "/answer-submissions/mine", "",
+                                         "application/json", "");
+  CHECK(mine.status == 401);
+}
+
+TEST_CASE(
+    "AnswerSubmission admin endpoints require admin and 404 unknown ids") {
+  auto user_token = test_helpers::authenticate("127.0.0.1", 8848, "answeruser5",
+                                               "answeruser5@example.com");
+  auto admin_token =
+      test_helpers::login_only("127.0.0.1", 8848, "Admin", "12345678");
+
+  // The review queue is admin-only.
+  auto queue = test_helpers::http_request("GET", "127.0.0.1", 8848,
+                                          "/admin/answer-submissions", "",
+                                          "application/json", user_token);
+  CHECK(queue.status == 403);
+
+  auto admin_queue = test_helpers::http_request(
+      "GET", "127.0.0.1", 8848, "/admin/answer-submissions", "",
+      "application/json", admin_token);
+  CHECK(admin_queue.status == 200);
+  CHECK(admin_queue.json_body.is_array());
+
+  // Reviewing a submission that does not exist.
+  auto approve = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848, "/admin/answer-submissions/999999/approve", "",
+      "application/json", admin_token);
+  CHECK(approve.status == 404);
+
+  auto reject = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848, "/admin/answer-submissions/999999/reject", "",
+      "application/json", admin_token);
+  CHECK(reject.status == 404);
+}
+
+TEST_CASE("AnswerSubmission reject keeps the option out; re-review is 409") {
+  auto user_token = test_helpers::authenticate("127.0.0.1", 8848, "answeruser6",
+                                               "answeruser6@example.com");
+  auto admin_token =
+      test_helpers::login_only("127.0.0.1", 8848, "Admin", "12345678");
+
+  // Submit a proposal...
+  nlohmann::json body = {{"text", "Maybe"}};
+  auto create = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848, "/questions/3/answer-submissions", body.dump(),
+      "application/json", user_token);
+  CHECK(create.status == 201);
+  const int sub_id = create.json_body["id"].get<int>();
+  const std::string url = "/admin/answer-submissions/" + std::to_string(sub_id);
+
+  // ... and reject it.
+  auto reject =
+      test_helpers::http_request("POST", "127.0.0.1", 8848, url + "/reject", "",
+                                 "application/json", admin_token);
+  CHECK(reject.status == 200);
+  CHECK(reject.json_body["submission_status"] == "rejected");
+  CHECK(reject.json_body["reviewed_by"].is_string());
+
+  // The option is NOT on the question.
+  auto answers = test_helpers::http_request(
+      "GET", "127.0.0.1", 8848, "/questions/3/answers", "", "application/json");
+  CHECK(answers.status == 200);
+  for (const auto& a : answers.json_body) {
+    CHECK(a["text"].get<std::string>() != "Maybe");
+  }
+
+  // Rejecting again is a conflict (already reviewed).
+  auto reject_again =
+      test_helpers::http_request("POST", "127.0.0.1", 8848, url + "/reject", "",
+                                 "application/json", admin_token);
+  CHECK(reject_again.status == 409);
+  CHECK(reject_again.json_body.contains("error"));
+
+  // Approving a rejected submission is a conflict too.
+  auto approve_rejected =
+      test_helpers::http_request("POST", "127.0.0.1", 8848, url + "/approve",
+                                 "", "application/json", admin_token);
+  CHECK(approve_rejected.status == 409);
+
+  // The submitter sees it with ?status=rejected.
+  auto mine = test_helpers::http_request(
+      "GET", "127.0.0.1", 8848, "/answer-submissions/mine?status=rejected", "",
+      "application/json", user_token);
+  CHECK(mine.status == 200);
+  bool in_mine = false;
+  for (const auto& s : mine.json_body) {
+    if (s["id"].get<int>() == sub_id && s["submission_status"] == "rejected") {
+      in_mine = true;
+    }
+  }
+  CHECK(in_mine);
+
+  // And a second approval attempt on an approved submission is a 409 as well.
+  nlohmann::json body2 = {{"text", "Occasionally"}};
+  auto create2 = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848, "/questions/3/answer-submissions",
+      body2.dump(), "application/json", user_token);
+  CHECK(create2.status == 201);
+  const std::string url2 = "/admin/answer-submissions/" +
+                           std::to_string(create2.json_body["id"].get<int>());
+  auto approve2 =
+      test_helpers::http_request("POST", "127.0.0.1", 8848, url2 + "/approve",
+                                 "", "application/json", admin_token);
+  CHECK(approve2.status == 200);
+  auto approve2_again =
+      test_helpers::http_request("POST", "127.0.0.1", 8848, url2 + "/approve",
+                                 "", "application/json", admin_token);
+  CHECK(approve2_again.status == 409);
+}
