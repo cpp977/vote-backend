@@ -46,10 +46,17 @@ RUN apt-get update && apt-get install -t trixie-backports -y --no-install-recomm
 
 WORKDIR /src
 
-# Install vcpkg
+# Install vcpkg from the checked-out submodule, so the image always resolves
+# exactly the dependency set that native and CI builds use (the gitlink), not
+# whatever vcpkg master happens to be at build time. The .containerignore keeps
+# the submodule's local caches (downloads/buildtrees/...) out of the build
+# context; the registry (ports/, versions/, scripts/) is what lands in the
+# image. A missing submodule fails loudly here instead of silently drifting.
 ARG VCPKG_ROOT=/src/vcpkg
-RUN git clone --depth 1 https://github.com/microsoft/vcpkg.git ${VCPKG_ROOT} \
-    && ${VCPKG_ROOT}/bootstrap-vcpkg.sh
+COPY vcpkg/ ${VCPKG_ROOT}/
+RUN test -x "${VCPKG_ROOT}/bootstrap-vcpkg.sh" \
+    || (echo "vcpkg submodule not initialised; run: git submodule update --init" >&2; exit 1)
+RUN "${VCPKG_ROOT}/bootstrap-vcpkg.sh"
 
 # Only the manifest and the overlay ports select the dependency set. Copying
 # anything else here would tie this (cacheable) stage to the project sources.
