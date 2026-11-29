@@ -2,12 +2,15 @@
 
 #include <doctest/doctest.h>
 #include <fmt/format.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
+#include <algorithm>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/version.hpp>
-#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -17,10 +20,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <sys/types.h>
-#include <sys/wait.h>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
 namespace test_helpers {
@@ -277,6 +277,28 @@ class NativeStack {
   NativeStack(const NativeStack&) = delete;
   NativeStack& operator=(const NativeStack&) = delete;
 
+  /// Path of the maintenance flag file the backend's in-process gate watches.
+  const std::string& maintenance_flag() const { return maintenance_flag_; }
+
+  /// Whether the backend was configured with a maintenance flag file at all.
+  /// False for the container path, whose config comes from the repository and
+  /// leaves the gate to nginx, so maintenance tests must skip there.
+  bool maintenance_configured() const { return !maintenance_flag_.empty(); }
+
+  /// Opens or closes the maintenance window by creating or removing the flag
+  /// file. Takes effect on the next request; nothing is restarted.
+  void set_maintenance(bool enabled) const {
+    std::error_code ec;
+    if (enabled) {
+      std::filesystem::create_directories(
+          std::filesystem::path(maintenance_flag_).parent_path(), ec);
+      std::ofstream out(maintenance_flag_);
+      out << "maintenance\n";
+    } else {
+      std::filesystem::remove(maintenance_flag_, ec);
+    }
+  }
+
   void start() {
     require_tool("initdb");
     require_tool("pg_ctl");
@@ -287,24 +309,29 @@ class NativeStack {
     pgdata_ = fmt::format("{}/pgdata", scratch_);
     conf_dir_ = fmt::format("{}/conf", scratch_);
     sock_dir_ = fmt::format("{}/sock", scratch_);
+    maintenance_flag_ = fmt::format("{}/maintenance/MAINTENANCE", scratch_);
     for (const auto& d : {pgdata_, conf_dir_, sock_dir_}) {
       run(fmt::format("mkdir -p {}", d));
     }
 
     // trust auth on the unix socket only: this cluster is scratch, lives for a
     // single test run, and is not listening on any TCP port.
-    run(fmt::format("initdb -D {} -U postgres --auth-local=trust "
+    run(
+        fmt::format("initdb -D {} -U postgres --auth-local=trust "
                     "--auth-host=reject",
                     pgdata_));
-    run(fmt::format("pg_ctl -D {} -l {}/pg.log -o \"-p {} -k {} "
+    run(
+        fmt::format("pg_ctl -D {} -l {}/pg.log -o \"-p {} -k {} "
                     "-c listen_addresses=''\" start",
                     pgdata_, scratch_, pg_port_, sock_dir_));
     wait_for_postgres();
 
-    run(fmt::format("psql -h {} -p {} -U postgres -d postgres -c "
+    run(
+        fmt::format("psql -h {} -p {} -U postgres -d postgres -c "
                     "\"DROP DATABASE IF EXISTS vote\"",
                     sock_dir_, pg_port_));
-    run(fmt::format("psql -h {} -p {} -U postgres -d postgres -c "
+    run(
+        fmt::format("psql -h {} -p {} -U postgres -d postgres -c "
                     "\"CREATE DATABASE vote\"",
                     sock_dir_, pg_port_));
 
@@ -314,8 +341,7 @@ class NativeStack {
     // exercises the tool itself; running it here would add a binary to the
     // container-free path, which exists precisely so the suite also runs where
     // podman cannot.
-    const std::string migrations_dir =
-        fmt::format("{}/migrations", repo_root_);
+    const std::string migrations_dir = fmt::format("{}/migrations", repo_root_);
     std::vector<std::string> migrations;
     for (const auto& entry :
          std::filesystem::directory_iterator(migrations_dir)) {
@@ -330,16 +356,17 @@ class NativeStack {
       throw std::runtime_error("no migrations found in " + migrations_dir);
     }
     // Same shape golang-migrate's postgres driver uses.
-    run(fmt::format("psql -h {} -p {} -U postgres -d vote -v ON_ERROR_STOP=1 "
+    run(
+        fmt::format("psql -h {} -p {} -U postgres -d vote -v ON_ERROR_STOP=1 "
                     "-c \"CREATE TABLE schema_migrations (version bigint "
                     "NOT NULL PRIMARY KEY, dirty boolean NOT NULL)\"",
                     sock_dir_, pg_port_));
     for (const auto& migration : migrations) {
       const std::string name =
           std::filesystem::path(migration).filename().string();
-      const long long version =
-          std::stoll(name.substr(0, name.find('_')));
-      run(fmt::format("psql -h {} -p {} -U postgres -d vote "
+      const long long version = std::stoll(name.substr(0, name.find('_')));
+      run(
+          fmt::format("psql -h {} -p {} -U postgres -d vote "
                       "--single-transaction -v ON_ERROR_STOP=1 -f {} "
                       "-c \"INSERT INTO schema_migrations (version, dirty) "
                       "VALUES ({}, false)\"",
@@ -351,7 +378,8 @@ class NativeStack {
     // db-migrate role does, and each file in its own psql session on purpose
     // (seed_data.sql relies on currval('questions_id_seq') across statements).
     for (const char* f : {"seed_data", "test_data"}) {
-      run(fmt::format("psql -h {} -p {} -U postgres -d vote "
+      run(
+          fmt::format("psql -h {} -p {} -U postgres -d vote "
                       "-v ON_ERROR_STOP=1 -f {}/seed/{}.sql",
                       sock_dir_, pg_port_, repo_root_, f));
     }
@@ -387,8 +415,8 @@ class NativeStack {
 
  private:
   static void require_tool(const char* tool) {
-    if (std::system(fmt::format("command -v {} >/dev/null 2>&1", tool).c_str()) !=
-        0) {
+    if (std::system(
+            fmt::format("command -v {} >/dev/null 2>&1", tool).c_str()) != 0) {
       throw std::runtime_error(
           fmt::format("'{}' not found on PATH. Install the PostgreSQL server "
                       "package to run the integration tests natively.",
@@ -418,9 +446,9 @@ class NativeStack {
   }
 
   void wait_for_postgres() const {
-    const auto probe = fmt::format(
-        "psql -h {} -p {} -U postgres -d postgres -c \"SELECT 1\"",
-        sock_dir_, pg_port_);
+    const auto probe =
+        fmt::format("psql -h {} -p {} -U postgres -d postgres -c \"SELECT 1\"",
+                    sock_dir_, pg_port_);
     for (int i = 0; i < 60; ++i) {
       if (std::system((probe + " >/dev/null 2>&1").c_str()) == 0) return;
       std::this_thread::sleep_for(std::chrono::milliseconds{250});
@@ -471,6 +499,14 @@ class NativeStack {
     cfg["password_reset_max_attempts"] = 50;
     cfg["password_reset_rate_limit_window_minutes"] = 15;
     cfg["password_reset_rate_limit_max_requests"] = 50;
+
+    // In-process maintenance gate. The flag lives in the scratch directory and
+    // is removed before the backend starts: the suite is order-dependent, so a
+    // leftover flag from an aborted run (VOTE_BACKEND_NATIVE_KEEP=1) would
+    // otherwise answer 503 for every later test.
+    std::error_code ec;
+    std::filesystem::remove(maintenance_flag(), ec);
+    cfg["maintenance_flag_file"] = maintenance_flag();
 
     run(fmt::format("mkdir -p {}/static", scratch_));
     std::ofstream out(fmt::format("{}/config.json", conf_dir_));
@@ -532,6 +568,7 @@ class NativeStack {
   std::string pgdata_;
   std::string conf_dir_;
   std::string sock_dir_;
+  std::string maintenance_flag_;
   int pg_port_ = 55432;
   bool keep_ = false;
   pid_t backend_pid_ = -1;
@@ -554,8 +591,16 @@ class NativeStack {
 // ---------------------------------------------------------------------------
 struct GlobalTestFixture {
   std::string access_token;
+  /// Whether the running backend can be put into maintenance by the test.
+  /// True only for the container-free path, whose config points the in-process
+  /// gate at a flag file; the container deployment leaves the gate to nginx.
+  bool maintenance_supported{false};
   GlobalTestFixture();
   ~GlobalTestFixture();
+
+  /// Opens or closes the maintenance window; a no-op when
+  /// [maintenance_supported] is false.
+  void set_maintenance(bool enabled) const;
 };
 
 extern GlobalTestFixture global_fixture;

@@ -29,6 +29,7 @@ set(
     VOTE_BACKEND_SOURCES
     src/controllers/AuthController.cpp
     src/controllers/CategoryController.cpp
+    src/controllers/MaintenanceController.cpp
     src/controllers/QuestionController.cpp
     src/controllers/UserController.cpp
     src/filters/JwtAuthFilter.cpp
@@ -71,6 +72,7 @@ set(
     tests/BirthYearBucketer_test.cpp
     tests/Nationality_test.cpp
     tests/Region_test.cpp
+    tests/config_test.cpp
 )
 
 set(

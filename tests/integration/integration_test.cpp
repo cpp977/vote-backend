@@ -23,6 +23,7 @@ GlobalTestFixture::GlobalTestFixture() {
     const std::string base = get_env("VOTE_BACKEND_SRC", ".");
     native_stack = std::make_unique<test_helpers::NativeStack>(base);
     native_stack->start();
+    maintenance_supported = native_stack->maintenance_configured();
   } else {
     // Resolve paths relative to the project source directory so it works
     // regardless of the working directory CTest sets.
@@ -36,6 +37,16 @@ GlobalTestFixture::GlobalTestFixture() {
   // Login as the pre-seeded admin user (Admin / 12345678) for testing admin
   // endpoints.
   access_token = login_only("127.0.0.1", 8848, "Admin", "12345678");
+}
+
+void GlobalTestFixture::set_maintenance(bool enabled) const {
+  if (!maintenance_supported) {
+    return;
+  }
+  native_stack->set_maintenance(enabled);
+  // The flag is picked up per request, but give the gate a moment so a
+  // following request cannot race a not-yet-visible file.
+  std::this_thread::sleep_for(std::chrono::milliseconds{100});
 }
 
 GlobalTestFixture::~GlobalTestFixture() {

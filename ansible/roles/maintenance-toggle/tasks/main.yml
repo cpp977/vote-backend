@@ -1,0 +1,35 @@
+---
+# roles/maintenance-toggle/tasks/main.yml
+# Creates or removes the maintenance flag file. nginx evaluates
+# `if (-f <flag>)` per request, so the change takes effect on the next request
+# without reloading or restarting the proxy container.
+#
+# Required variable:
+#   vote_backend_maintenance_enabled (bool) - true turns maintenance on.
+
+- name: Fail when vote_backend_maintenance_enabled is not defined
+  ansible.builtin.fail:
+    msg: >-
+      maintenance-toggle requires vote_backend_maintenance_enabled (true to
+      enable the maintenance window, false to disable it), e.g.
+      -e vote_backend_maintenance_enabled=true
+  when: vote_backend_maintenance_enabled is not defined
+
+- name: Ensure maintenance flag directory exists
+  ansible.builtin.file:
+    path: "{{ vote_backend_maintenance_dir }}"
+    state: directory
+    mode: "0755"
+
+- name: Enable maintenance window (create the flag file)
+  ansible.builtin.file:
+    path: "{{ vote_backend_maintenance_dir }}/{{ vote_backend_maintenance_flag_name }}"
+    state: touch
+    mode: "0644"
+  when: vote_backend_maintenance_enabled | bool
+
+- name: Disable maintenance window (remove the flag file)
+  ansible.builtin.file:
+    path: "{{ vote_backend_maintenance_dir }}/{{ vote_backend_maintenance_flag_name }}"
+    state: absent
+  when: not (vote_backend_maintenance_enabled | bool)

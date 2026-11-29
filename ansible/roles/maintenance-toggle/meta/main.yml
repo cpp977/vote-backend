@@ -1,0 +1,15 @@
+---
+galaxy_info:
+  description: >-
+    Toggles the maintenance window of an already deployed vote-backend by
+    creating or removing the flag file the nginx reverse proxy tests on every
+    request. No service is reloaded or restarted.
+  author: vote-backend
+  license: MIT
+  min_ansible_version: "2.14"
+  platforms:
+    - name: Debian
+      versions:
+        - trixie
+
+dependencies: []

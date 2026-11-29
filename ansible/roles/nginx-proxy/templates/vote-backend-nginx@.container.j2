@@ -21,6 +21,9 @@ PublishPort=8443:443
 Volume=%h/.config/vote-backend/default.conf:/etc/nginx/conf.d/default.conf:Z
 Volume=%h/.config/vote-backend/nginx.conf:/etc/nginx/nginx.conf:Z
 Volume=%h/.config/vote-backend/tls:/etc/nginx/tls:Z,ro
+# Maintenance flag directory (read-only): the presence of the flag file makes
+# nginx answer 503 for everything but /maintenance/status.
+Volume={{ vote_backend_maintenance_dir }}:/etc/vote/maintenance:Z,ro
 
 [Service]
 Restart=on-failure

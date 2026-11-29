@@ -31,3 +31,18 @@ struct StatsConfig {
 };
 
 StatsConfig load_stats_config();
+
+/// Configuration for the maintenance window gate.
+///
+/// The gate is driven by the existence of a flag file, which lets an operator
+/// open and close a maintenance window without restarting the backend. The
+/// reverse proxy (nginx) implements the same check for the deployments that
+/// have one; this is the in-process equivalent for deployments that do not.
+struct MaintenanceConfig {
+  /// Path of the flag file. Empty when the gate is disabled, which is the
+  /// default: a deployment behind nginx leaves it unset so only one component
+  /// answers 503.
+  std::string flag_file{};
+};
+
+MaintenanceConfig load_maintenance_config();

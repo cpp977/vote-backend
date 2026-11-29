@@ -168,6 +168,80 @@ TEST_CASE("GET /version answers the OPTIONS preflight") {
   CHECK(resp.status == 204);
 }
 
+// The maintenance status endpoint is the one path the reverse proxy never
+// gates, so a client can always discover the state. The backend itself is not
+// gated (nginx serves the 503), hence it reports false.
+TEST_CASE("GET /maintenance/status reports no maintenance (unrestricted)") {
+  auto resp = test_helpers::http_request(
+      "GET", "127.0.0.1", 8848, "/maintenance/status", "", "application/json");
+  CHECK(resp.status == 200);
+  CHECK(resp.json_body.is_boolean());
+  CHECK(resp.json_body.get<bool>() == false);
+}
+
+TEST_CASE("GET /maintenance/status ignores authentication state") {
+  auto resp = test_helpers::http_request("GET", "127.0.0.1", 8848,
+                                         "/maintenance/status", "",
+                                         "application/json", "not-a-token");
+  CHECK(resp.status == 200);
+  CHECK(resp.json_body.is_boolean());
+}
+
+TEST_CASE("GET /maintenance/status answers the OPTIONS preflight") {
+  auto resp =
+      test_helpers::http_request("OPTIONS", "127.0.0.1", 8848,
+                                 "/maintenance/status", "", "application/json");
+  CHECK(resp.status == 204);
+}
+
+// The in-process gate (used by the container-free path, where no nginx sits in
+// front) answers 503 for every path except the status endpoint. The container
+// deployment leaves maintenance_flag_file unset, so these cases skip there.
+TEST_CASE("Maintenance gate answers 503 and reports the state") {
+  if (!global_fixture.maintenance_supported) {
+    MESSAGE("maintenance gate not configured for this deployment; skipping");
+    return;
+  }
+
+  // Nothing is gated while the flag file is absent.
+  global_fixture.set_maintenance(false);
+  auto before = test_helpers::http_request(
+      "GET", "127.0.0.1", 8848, "/maintenance/status", "", "application/json");
+  CHECK(before.status == 200);
+  CHECK(before.json_body.is_boolean());
+  CHECK(before.json_body.get<bool>() == false);
+
+  // Closing the window must not have left anything gated.
+  auto open = test_helpers::http_request("GET", "127.0.0.1", 8848, "/version",
+                                         "", "application/json");
+  CHECK(open.status == 200);
+
+  global_fixture.set_maintenance(true);
+
+  // Every ordinary endpoint is gated, authenticated or not.
+  auto gated = test_helpers::http_request("GET", "127.0.0.1", 8848, "/version",
+                                          "", "application/json");
+  CHECK(gated.status == 503);
+  auto gated_auth = test_helpers::http_request(
+      "GET", "127.0.0.1", 8848, "/questions/lang/en", "", "application/json",
+      global_fixture.access_token);
+  CHECK(gated_auth.status == 503);
+
+  // ... while the status endpoint stays reachable and tells the truth.
+  auto during = test_helpers::http_request(
+      "GET", "127.0.0.1", 8848, "/maintenance/status", "", "application/json");
+  CHECK(during.status == 200);
+  CHECK(during.json_body.is_boolean());
+  CHECK(during.json_body.get<bool>() == true);
+
+  // Always leave the window closed again: the suite is order-dependent.
+  global_fixture.set_maintenance(false);
+  auto after = test_helpers::http_request(
+      "GET", "127.0.0.1", 8848, "/maintenance/status", "", "application/json");
+  CHECK(after.status == 200);
+  CHECK(after.json_body.get<bool>() == false);
+}
+
 TEST_CASE("GetQuestionsByLanguage returns only English questions") {
   auto resp = test_helpers::http_request(
       "GET", "127.0.0.1", 8848, "/questions/lang/en", "", "application/json",

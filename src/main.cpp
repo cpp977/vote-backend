@@ -8,7 +8,7 @@
 #include <string>
 
 #include "drogon/HttpAppFramework.h"
-
+#include "vote-backend/controllers/MaintenanceController.hpp"
 #include "vote-backend/utils/Config.hpp"
 
 int main() {
@@ -32,7 +32,7 @@ int main() {
   drogon::app().loadConfigFile(fmt::format("{}/config.json", conf_path));
 
   auto cfg = load_cors_config();
-  
+
   drogon::app().registerPreRoutingAdvice(
       [cfg](const drogon::HttpRequestPtr& req, drogon::AdviceCallback&& acb,
             drogon::AdviceChainCallback&& accb) {
@@ -46,6 +46,27 @@ int main() {
           return;
         }
         accb();
+      });
+
+  // Maintenance gate. While the configured flag file exists every request is
+  // answered with 503, except the status endpoint clients poll to discover the
+  // state. The path is read once (MaintenanceController::flag_file caches it),
+  // only the existence check runs per request. Deployments behind the nginx
+  // reverse proxy leave maintenance_flag_file unset, so this stays off there
+  // and nginx alone answers 503.
+  drogon::app().registerPreRoutingAdvice(
+      [](const drogon::HttpRequestPtr& req, drogon::AdviceCallback&& acb,
+         drogon::AdviceChainCallback&& accb) {
+        if (req->path() == "/maintenance/status" ||
+            !MaintenanceController::is_active()) {
+          accb();
+          return;
+        }
+        auto resp = drogon::HttpResponse::newHttpResponse();
+        resp->setStatusCode(drogon::k503ServiceUnavailable);
+        resp->setContentTypeCode(drogon::CT_APPLICATION_JSON);
+        resp->setBody("{\"error\":\"maintenance\"}");
+        acb(resp);
       });
 
   drogon::app().registerPostHandlingAdvice(

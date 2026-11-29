@@ -87,6 +87,17 @@ vote_backend_postgres_data_dir: "{{ ansible_facts['env']['HOME'] }}/.local/share
 vote_backend_tls_dir: "{{ ansible_facts['env']['HOME'] }}/.config/vote-backend/tls"
 vote_backend_nginx_conf: "{{ ansible_facts['env']['HOME'] }}/.config/vote-backend/default.conf"
 
+# Maintenance window flag. While the file vote_backend_maintenance_flag_file
+# exists the nginx reverse proxy answers every request with 503 except
+# GET /maintenance/status. The directory is bind-mounted read-only into the
+# nginx container, and nginx tests for the file on every request, so toggling
+# maintenance is a plain touch/rm on the host - no reload, no restart.
+vote_backend_maintenance_dir: "{{ ansible_facts['env']['HOME'] }}/.local/share/vote-backend/maintenance"
+vote_backend_maintenance_flag_name: MAINTENANCE
+# Path of the flag as nginx sees it inside the container (must match the
+# read-only mount in the vote-backend-nginx quadlet).
+vote_backend_maintenance_flag_file: "/etc/vote/maintenance/{{ vote_backend_maintenance_flag_name }}"
+
 # nginx server_name served by the reverse proxy. Defaults to the local
 # placeholder; the deploy.yml playbook overrides this with the real ACME domain
 # so the TLS certificate (Let's Encrypt) matches the requested host.

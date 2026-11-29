@@ -90,3 +90,25 @@ HMACConfig load_hmac_config() {
       static_cast<int16_t>(json_cfg["hmac_key_version"].asInt());
   return cfg;
 }
+
+MaintenanceConfig load_maintenance_config() {
+  MaintenanceConfig cfg;
+  const char* conf_path_c = std::getenv("VOTE_BACKEND_CONFPATH");
+  std::string config_path =
+      conf_path_c ? std::string(conf_path_c) : "/etc/vote";
+
+  Json::Value json_cfg;
+  std::ifstream ifs(fmt::format("{}/config.json", config_path));
+  if (ifs.is_open()) {
+    ifs >> json_cfg;
+    ifs.close();
+  }
+
+  // Empty by default: the gate stays off unless a flag file is configured, so
+  // a deployment whose 503 comes from the reverse proxy is unaffected.
+  cfg.flag_file = "";
+  if (json_cfg.isMember("maintenance_flag_file")) {
+    cfg.flag_file = json_cfg["maintenance_flag_file"].asString();
+  }
+  return cfg;
+}

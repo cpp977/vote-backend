@@ -24,6 +24,13 @@
     dest: "{{ ansible_facts['env']['HOME'] }}/.config/vote-backend/nginx.conf"
     mode: "0644"
 
+- name: Ensure maintenance flag directory exists (persistent deployment)
+  ansible.builtin.file:
+    path: "{{ vote_backend_maintenance_dir }}"
+    state: directory
+    mode: "0755"
+  when: vote_backend_postgres_persistent | default(false)
+
 - name: Install vote-backend-nginx quadlet (persistent deployment)
   ansible.builtin.template:
     src: "vote-backend-nginx@.container.j2"
