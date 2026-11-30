@@ -6,50 +6,95 @@
 #
 # Maintenance mode:
 #   While the flag file {{ vote_backend_maintenance_flag_file }} exists, every
-#   request is answered with 503 except GET /maintenance/status, which always
-#   reaches the backend so clients can discover the state. The flag is tested
-#   with `if (-f ...)`, which nginx evaluates per request, so toggling
-#   maintenance needs neither a reload nor a restart - only the creation or
-#   removal of that file (see roles/maintenance-toggle). `return` is one of the
-#   two directives documented as safe inside `if`.
+#   request is answered with 503 except GET /maintenance/status and
+#   GET /maintenance/schedule, which always reach the backend so clients can
+#   discover the state. The flag is tested with `if (-f ...)`, which nginx
+#   evaluates per request, so toggling maintenance needs neither a reload nor
+#   a restart - only the creation or removal of that file (see
+#   roles/maintenance-toggle). `return` is one of the two directives
+#   documented as safe inside `if`; the response body and content type are
+#   produced in the @maintenance location, because `default_type` is not
+#   allowed inside `if`.
+
+upstream vote_backend {
+    server vote-backend:8848;
+    keepalive 16;
+}
+
+# Reject requests for unknown hostnames / direct-IP scans.
+server {
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+    ssl_reject_handshake on;
+}
 
 server {
     listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;                      # needs nginx >= 1.25.1; otherwise use "listen 443 ssl http2;"
     server_name {{ vote_backend_nginx_server_name }};
 
     ssl_certificate     /etc/nginx/tls/fullchain.pem;
     ssl_certificate_key /etc/nginx/tls/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_session_cache   shared:SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+    # Security headers (note: add_header in a location REPLACES these).
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy no-referrer always;
+    # add_header Strict-Transport-Security "max-age=31536000" always;  # enable once TLS is stable
+
+    # Request limits / slow-client protection
+    client_max_body_size 1m;       # raise explicitly if the API takes larger uploads
+    client_header_timeout 10s;
+    client_body_timeout   10s;
+    send_timeout          10s;
+    limit_conn_status     429;     # default is 503, which would look like maintenance
+
+    # Shared proxy settings, inherited by every location below that
+    # does not define its own proxy_set_header.
+    proxy_http_version 1.1;
+    proxy_set_header Connection        "";
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $remote_addr;   # overwrite, don't append (anti-spoofing)
+    proxy_set_header X-Forwarded-Proto $scheme;
 
     # Maintenance status endpoint: never gated, so a client can always poll it.
     # The schedule endpoint is exempt for the same reason: the announcement of
     # an upcoming window must stay readable while the deployment answers 503.
+    # Still rate limited and read-only.
     location ~ ^/maintenance/(status|schedule)$ {
-        proxy_pass http://vote-backend:8848;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        limit_except GET { deny all; }   # GET (and HEAD) only
+        limit_req  zone=perip burst=20 nodelay;
+        limit_conn perip_conn 20;
+        limit_req_status 429;
+        proxy_pass http://vote_backend;
     }
 
     # Proxy to the backend container by its name on the vote.network.
     location / {
-        limit_req   zone=perip burst=20 nodelay;
-        limit_conn  perip_conn 20;
+        limit_req  zone=perip burst=20 nodelay;
+        limit_conn perip_conn 20;
         limit_req_status 429;
 
         # Maintenance gate. The flag file lives in a read-only mount so the
         # container cannot change it; only the host-side toggle can.
         if (-f {{ vote_backend_maintenance_flag_file }}) {
-            default_type application/json;
-            return 503 '{"error":"maintenance"}';
+            return 503;
         }
+        error_page 503 @maintenance;
 
-        proxy_pass http://vote-backend:8848;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_pass http://vote_backend;
+    }
+
+    location @maintenance {
+        default_type application/json;
+        add_header Retry-After 120 always;
+        add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options nosniff always;   # repeated: add_header isn't inherited here
+        return 503 '{"error":"maintenance"}';
     }
 }

@@ -93,9 +93,10 @@ vote_backend_nginx_conf: "{{ ansible_facts['env']['HOME'] }}/.config/vote-backen
 
 # Maintenance window flag. While the file vote_backend_maintenance_flag_file
 # exists the nginx reverse proxy answers every request with 503 except
-# GET /maintenance/status. The directory is bind-mounted read-only into the
-# nginx container, and nginx tests for the file on every request, so toggling
-# maintenance is a plain touch/rm on the host - no reload, no restart.
+# GET /maintenance/status and GET /maintenance/schedule. The directory is
+# bind-mounted read-only into the nginx container, and nginx tests for the file
+# on every request, so toggling maintenance is a plain touch/rm on the host -
+# no reload, no restart.
 vote_backend_maintenance_dir: "{{ ansible_facts['env']['HOME'] }}/.local/share/vote-backend/maintenance"
 vote_backend_maintenance_flag_name: MAINTENANCE
 # Path of the flag as nginx sees it inside the container (must match the
