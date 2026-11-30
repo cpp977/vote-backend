@@ -1,0 +1,31 @@
+---
+# playbooks/maintenance-window-dev.yml
+# Toggles the maintenance window of the staging deployment (the dev group that
+# deploy-local.yml deploys).
+#
+# Usage:
+#   ansible-playbook ansible/playbooks/maintenance-window-dev.yml \
+#     -e vote_backend_maintenance_enabled=true    # turn maintenance on
+#   ansible-playbook ansible/playbooks/maintenance-window-dev.yml \
+#     -e vote_backend_maintenance_enabled=false   # turn maintenance off
+#
+# While maintenance is on, the nginx reverse proxy answers every request with
+# 503 except GET /maintenance/status and GET /maintenance/schedule. The switch
+# is the existence of a flag file that nginx tests per request, so nothing is
+# reloaded or restarted and the change applies to the very next request.
+#
+# Requires an already deployed stack (run deploy-local.yml first), because the
+# flag directory is bind-mounted into the nginx container by its quadlet - and
+# that mount only exists while vote_backend_postgres_persistent is true.
+#
+# The live deployment has its own playbook, maintenance-window-prod.yml. The
+# group is hardcoded per playbook on purpose, exactly like deploy-local.yml and
+# deploy.yml, so the target is visible in the command being run instead of
+# being one -e away from the wrong host.
+
+- name: Toggle the vote-backend maintenance window (staging)
+  hosts: dev
+  gather_facts: true
+
+  roles:
+    - role: maintenance-toggle
