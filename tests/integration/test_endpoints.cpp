@@ -242,6 +242,93 @@ TEST_CASE("Maintenance gate answers 503 and reports the state") {
   CHECK(after.json_body.get<bool>() == false);
 }
 
+TEST_CASE("Maintenance schedule is empty by default") {
+  auto resp = test_helpers::http_request("GET", "127.0.0.1", 8848,
+                                         "/maintenance/schedule", "",
+                                         "application/json");
+  CHECK(resp.status == 200);
+  // No window is announced unless a test created one.
+  CHECK(resp.json_body.is_null());
+}
+
+TEST_CASE("Admin can announce, list and cancel a maintenance window") {
+  const std::string admin = global_fixture.access_token;
+
+  // The window starts in the past and ends in the future, so it is the
+  // announced one immediately.
+  const std::string starts_at = "2020-01-01T00:00:00Z";
+  const std::string ends_at = "2999-01-01T00:00:00Z";
+
+  auto created = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848, "/admin/maintenance",
+      fmt::format(R"({{"starts_at":"{}","ends_at":"{}"}})", starts_at, ends_at),
+      "application/json", admin);
+  CHECK(created.status == 201);
+  CHECK(created.json_body.is_object());
+  test_helpers::check_json_has_keys(
+      created.json_body,
+      {"id", "starts_at", "ends_at", "created_at", "updated_at"},
+      "POST /admin/maintenance");
+  const std::string id =
+      created.json_body["id"].is_string()
+          ? created.json_body["id"].get<std::string>()
+          : std::to_string(created.json_body["id"].get<int64_t>());
+  CHECK_FALSE(id.empty());
+
+  // The public schedule endpoint reports it without authentication.
+  auto schedule = test_helpers::http_request("GET", "127.0.0.1", 8848,
+                                             "/maintenance/schedule", "",
+                                             "application/json");
+  CHECK(schedule.status == 200);
+  CHECK(schedule.json_body.is_object());
+  CHECK(schedule.json_body["starts_at"].get<std::string>() == starts_at);
+  CHECK(schedule.json_body["ends_at"].get<std::string>() == ends_at);
+
+  // Listing is admin-only.
+  auto forbidden = test_helpers::http_request(
+      "GET", "127.0.0.1", 8848, "/admin/maintenance", "", "application/json");
+  CHECK(forbidden.status == 401);
+
+  auto listed =
+      test_helpers::http_request("GET", "127.0.0.1", 8848, "/admin/maintenance",
+                                 "", "application/json", admin);
+  CHECK(listed.status == 200);
+  CHECK(listed.json_body.is_array());
+  CHECK_FALSE(listed.json_body.empty());
+
+  // An inverted period is the caller's mistake, not a server fault.
+  auto invalid = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848, "/admin/maintenance",
+      fmt::format(R"({{"starts_at":"{}","ends_at":"{}"}})", ends_at, starts_at),
+      "application/json", admin);
+  CHECK(invalid.status == 400);
+
+  // Overlapping announcements are rejected while the first one is active.
+  auto clash = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848, "/admin/maintenance",
+      fmt::format(R"({{"starts_at":"{}","ends_at":"{}"}})", starts_at, ends_at),
+      "application/json", admin);
+  CHECK(clash.status == 409);
+
+  // Cancelling withdraws the announcement; the row itself is kept.
+  auto cancelled = test_helpers::http_request(
+      "DELETE", "127.0.0.1", 8848, fmt::format("/admin/maintenance/{}", id), "",
+      "application/json", admin);
+  CHECK(cancelled.status == 204);
+
+  auto after = test_helpers::http_request("GET", "127.0.0.1", 8848,
+                                          "/maintenance/schedule", "",
+                                          "application/json");
+  CHECK(after.status == 200);
+  CHECK(after.json_body.is_null());
+
+  // Cancelling twice is a 404: there is no active window with that id any more.
+  auto again = test_helpers::http_request(
+      "DELETE", "127.0.0.1", 8848, fmt::format("/admin/maintenance/{}", id), "",
+      "application/json", admin);
+  CHECK(again.status == 404);
+}
+
 TEST_CASE("GetQuestionsByLanguage returns only English questions") {
   auto resp = test_helpers::http_request(
       "GET", "127.0.0.1", 8848, "/questions/lang/en", "", "application/json",

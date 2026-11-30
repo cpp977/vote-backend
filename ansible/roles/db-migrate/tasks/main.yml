@@ -408,12 +408,12 @@
       else 'already up to date' }}){{ vote_backend_db_migration_note | default('') }}
   tags: [migrate]
 
-- name: Grant the maintenance role access to the questions and answer_submissions tables
+- name: Grant the maintenance role access to the questions, answer_submissions and maintenance_windows tables
   # The db-users role creates the maintenance role but cannot grant on these
   # tables before the schema exists, so the table-level grants are applied
   # here, after the migrations. Kept deliberately narrow: the maintenance job
-  # deletes rejected submissions (questions and answer options), it does not
-  # get to touch anything else.
+  # deletes rejected submissions (questions and answer options) and expired
+  # maintenance windows, it does not get to touch anything else.
   ansible.builtin.command:
     argv:
       - podman
@@ -427,7 +427,7 @@
       - -d
       - "{{ vote_backend_db_name }}"
       - -c
-      - "GRANT SELECT, DELETE ON questions, answer_submissions TO {{ vote_backend_db_maintenance_user }}"
+      - "GRANT SELECT, DELETE ON questions, answer_submissions, maintenance_windows TO {{ vote_backend_db_maintenance_user }}"
   changed_when: true
   no_log: true
   tags: [migrate]

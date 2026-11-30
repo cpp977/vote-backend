@@ -32,6 +32,15 @@ run_task "cleanup_rejected_questions" \
 run_task "cleanup_rejected_answer_submissions" \
     "DELETE FROM answer_submissions WHERE submission_status = 'rejected' AND reviewed_at < now() - interval '${DB_MAINTENANCE_ANSWER_RETENTION_DAYS} days';"
 
+# Announced maintenance windows. ends_at is NOT NULL, so a single predicate
+# covers both windows that ran and windows an administrator cancelled: a
+# cancelled row is invisible to the API anyway (every query filters
+# cancelled_at IS NULL), it is kept only for the admin history. Deleting by
+# ends_at rather than cancelled_at also catches the window that was never
+# cancelled and simply expired.
+run_task "cleanup_maintenance_windows" \
+    "DELETE FROM maintenance_windows WHERE ends_at < now() - interval '${DB_MAINTENANCE_WINDOW_RETENTION_DAYS} days';"
+
 # Add further independent maintenance tasks below using the same run_task
 # pattern. Note: vote_tokens pruning (if ever added) is a storage/performance
 # concern, not a privacy requirement — see privacy_implementation_tasks.md

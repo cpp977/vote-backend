@@ -53,6 +53,10 @@ vote_backend_seed_enabled: false
 # db maintenance
 vote_backend_rejected_questions_retention_days: 30
 vote_backend_rejected_answer_submissions_retention_days: 30
+# Announced maintenance windows are purged once they ended this long ago. The
+# window an administrator is currently looking at is never affected: only rows
+# whose ends_at is already in the past by the retention period are removed.
+vote_backend_maintenance_windows_retention_days: 30
 vote_backend_db_maintenance_schedule: daily
 
 # When true the container image is BUILT on the target host from the checked-out

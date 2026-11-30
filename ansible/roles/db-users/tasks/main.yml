@@ -221,7 +221,7 @@
   changed_when: true
   tags: [db-roles]
 
-# The maintenance role's SELECT/DELETE on questions and answer_submissions is
-# not granted here: it needs those tables to exist, and this role runs before
-# the schema is applied. See the db-migrate role, which applies it once the
-# migrations ran.
+# The maintenance role's SELECT/DELETE on questions, answer_submissions and
+# maintenance_windows is not granted here: it needs those tables to exist, and
+# this role runs before the schema is applied. See the db-migrate role, which
+# applies it once the migrations ran.

@@ -49,15 +49,17 @@ int main() {
       });
 
   // Maintenance gate. While the configured flag file exists every request is
-  // answered with 503, except the status endpoint clients poll to discover the
-  // state. The path is read once (MaintenanceController::flag_file caches it),
-  // only the existence check runs per request. Deployments behind the nginx
-  // reverse proxy leave maintenance_flag_file unset, so this stays off there
-  // and nginx alone answers 503.
+  // answered with 503, except the two maintenance endpoints clients poll to
+  // discover the state and the announced window. The path is read once
+  // (MaintenanceController::flag_file caches it), only the existence check
+  // runs per request. Deployments behind the nginx reverse proxy leave
+  // maintenance_flag_file unset, so this stays off there and nginx alone
+  // answers 503.
   drogon::app().registerPreRoutingAdvice(
       [](const drogon::HttpRequestPtr& req, drogon::AdviceCallback&& acb,
          drogon::AdviceChainCallback&& accb) {
         if (req->path() == "/maintenance/status" ||
+            req->path() == "/maintenance/schedule" ||
             !MaintenanceController::is_active()) {
           accb();
           return;

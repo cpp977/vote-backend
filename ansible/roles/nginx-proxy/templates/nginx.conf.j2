@@ -21,7 +21,9 @@ server {
     ssl_certificate_key /etc/nginx/tls/privkey.pem;
 
     # Maintenance status endpoint: never gated, so a client can always poll it.
-    location = /maintenance/status {
+    # The schedule endpoint is exempt for the same reason: the announcement of
+    # an upcoming window must stay readable while the deployment answers 503.
+    location ~ ^/maintenance/(status|schedule)$ {
         proxy_pass http://vote-backend:8848;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
