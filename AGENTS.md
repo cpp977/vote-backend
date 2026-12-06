@@ -5,6 +5,7 @@
 This is a c++ RESTful backend which uses the drogon c++ library.
 It uses a postgresql database as storage.
 Both the backend and the database are running in rootless podman containers using quadlets and systemd for orchestraction.
+Monitoring (Beszel hub + agent) runs natively as systemd user services next to them, see [Monitoring](#monitoring-beszel).
 
 For the **integration tests** there is also a container-free path that runs PostgreSQL and the backend natively, see [Run integration tests without containers](#run-integration-tests-without-containers). Use it whenever rootless podman is unavailable, for example inside a hardened agent sandbox where every mount is `nosuid` and `/run` is read-only: there `newuidmap` cannot gain `CAP_SETUID`, and the quadlet units have no user session to attach to.
 
@@ -39,6 +40,8 @@ an **nginx reverse proxy** that terminates TLS, so the backend is reachable over
   `vote.network`. The certificate is issued for `vote-backend.local`; add
   `vote-backend.local <host-ip>` to `/etc/hosts` so the name resolves. (A later `socat`
   forward from 443 → 8443 is not configured yet.)
+- **Beszel** (metrics, history, alerts) is deployed as native systemd *user* services and
+  exposed on the tailnet on port **8091** - see [Monitoring](#monitoring-beszel).
 
 Steps:
 1. Builds the `Containerfile` image
@@ -46,6 +49,7 @@ Steps:
 3. Installs quadlets (network, postgres, app, nginx) into the user systemd instance
 4. Reloads the user systemd daemon
 5. Starts and enables the database, backend, and nginx services
+6. Deploys Beszel (hub + agent) and points `tailscale serve` at the hub
 
 **Typical workflow**: run **build-and-test** first to validate changes natively, then run
 **deploy-local** to (re)deploy the containerized application as a persistent service.
@@ -151,6 +155,83 @@ Consequences worth knowing before editing either file:
 - `VCPKG_BINARY_SOURCES` is set to `x-gha,read` outside the default branch on
   purpose: a cache entry written by a `pull_request` run is scoped to
   `refs/pull/<n>/merge` and can never be restored by another run.
+
+## Monitoring (Beszel)
+
+One paragraph of intent: host and container metrics with history and threshold alerts, viewable
+from an Android home-screen icon over Tailscale, with **no monitoring inside a container** and no
+container-to-host network path. Everything is passive - neither the C++ backend nor PostgreSQL is
+instrumented.
+
+| Component | How it runs | Endpoint |
+| --- | --- | --- |
+| Beszel **hub** (UI, history, alert rules) | native systemd **user** service `beszel-hub.service` | `127.0.0.1:8090`, exposed as `https://<host>.<tailnet>.ts.net:8091` by `tailscale serve` |
+| Beszel **agent** (the sensor) | native systemd **user** service `beszel-agent.service` | no listener: it dials **out** to `HUB_URL=http://127.0.0.1:8090` (WebSocket mode) |
+| nginx | unchanged | 8443 - **not** in the monitoring path |
+
+Role: `ansible/roles/beszel` (tag `monitoring`), part of `deploy-local.yml` and `deploy.yml`,
+skipped when `vote_backend_beszel_enabled: false`. The only external tool it needs is `ssh-keygen`
+(openssh client) for the hub's keypair. To run it on its own:
+
+```sh
+ansible-playbook ansible/playbooks/deploy-local.yml --tags monitoring
+```
+
+Why native user services and not containers:
+
+- A container agent would need a container-to-host path to read `/proc`, the cgroup hierarchy and
+  the rootless `podman.sock`, and without `Network=host` it would only see its own network
+  namespace.
+- The agent shares the user systemd bus with the quadlets and reads the host's real interfaces.
+- Cost: no package management, so the release is **pinned** (`vote_backend_beszel_version` plus a
+  sha256 per architecture in `group_vars/all.yml`) and both tarballs are verified on download.
+  Never use `beszel update` / `beszel-agent update`; they defeat the pin.
+
+Bootstrap is fully automated, there is no "add system" step in the UI:
+
+- The role creates the hub's SSH keypair once (`~/.local/share/beszel/id_ed25519`, with
+  `ssh-keygen`) and hands the public half to the agent as `KEY`. That key is **mandatory in every
+  mode** - the agent loads it before it chooses between WebSocket and SSH - even though WebSocket
+  mode never uses it. The hub parses an existing key instead of replacing it, so the two stay
+  consistent.
+- The superuser is created with `beszel superuser upsert` (the hub is stopped first, because the
+  command opens the database directly).
+- The **first regular user** is then created through the hub's API with that superuser. This is not
+  optional: the `config.yml` sync assigns the system to the first entry of the `users` collection
+  and rejects a system with an empty user list (`users: cannot be blank`). A superuser does not
+  count - it lives in the separate `_superusers` collection - and anonymous registration is
+  disabled (`users.createRule` is null unless `USER_CREATION=true`).
+- Only now is `config.yml` rendered into the hub's data directory, followed by a hub restart. The
+  hub reads that file on every start and **deletes systems not listed in it**, so it is the single
+  definition of what is monitored; it carries the system's fingerprint token, which is the same
+  value the agent presents. That pairing is the whole handshake.
+
+Generated secrets are **not** committed: the agent token and the hub admin password are generated
+once into `~/.config/beszel/` (mode 0600) and read back on later runs, which is what makes the role
+idempotent. Set `vote_backend_beszel_agent_token` / `vote_backend_beszel_hub_admin_password` (e.g.
+from the vault) to supply your own. Back up `~/.local/share/beszel` (history, alert rules) and
+`~/.config/beszel` (secrets) together.
+
+What it does and does not see:
+
+- Containers: yes, through the rootless podman socket (`DOCKER_HOST=unix://%t/podman/podman.sock`),
+  including their health status.
+- Per-container CPU/memory: only if the user slice has the controllers delegated. Check
+  `cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers`;
+  the role warns when `cpu`/`memory` are missing.
+- **systemd services: system units only.** The agent's systemd monitoring uses the *system* bus, so
+  the user units the quadlets live in are not listed there - container status is what covers them.
+- Linger must be enabled (`loginctl enable-linger <user>`), otherwise the user services die at
+  logout; the role does it.
+
+## Health endpoint
+
+`GET /health` is the probe target (container `HEALTHCHECK`, and any external monitor later). It is
+unrestricted and performs a trivial `SELECT 1`, so *200* means the process is serving **and** the
+database answers; a *503* with `{ "status": "error" }` means it does not. Like the two maintenance
+endpoints it is **exempt from the maintenance gate** in `src/main.cpp` and in the nginx template -
+a probe that failed throughout an announced window would report an outage for a deployment that is
+behaving exactly as intended.
 
 ## Version
 
