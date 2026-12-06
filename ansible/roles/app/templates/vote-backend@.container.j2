@@ -20,6 +20,18 @@ Network=vote.network
 {% if not (vote_backend_postgres_persistent | default(false)) %}PublishPort=8848:8848
 {% endif %}
 Volume=%h/.config/vote-backend:/etc/vote
+# The health check is declared here and not only in the Containerfile: the
+# image is built with the OCI manifest format, and `Healthcheck` is a
+# Docker-specific config field, so the HEALTHCHECK instruction ends up in the
+# image history but never in its config - a container created from it has no
+# health check at all. These keys become `podman run --health-cmd ...` flags
+# instead, which do not depend on the image config. They need a quadlet that
+# knows them (recent Podman); an older one warns about unknown keys and the
+# container simply stays unchecked. The probe needs curl in the runtime stage.
+HealthCmd=curl -f http://localhost:8848/health || exit 1
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
 
 [Service]
 Restart=on-failure

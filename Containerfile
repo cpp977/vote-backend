@@ -108,12 +108,14 @@ LABEL org.opencontainers.image.title="vote-backend" \
       org.opencontainers.image.description="RESTful voting backend built with Drogon" \
       org.opencontainers.image.source="https://github.com/peschke/vote-backend"
 
-# Install only runtime libraries
+# Install only runtime libraries (curl is what the container health check
+# uses, see the HEALTHCHECK below and HealthCmd in the app quadlet)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libpq5 \
     libssl3 \
     zlib1g \
     ca-certificates \
+    curl \
     && rm -rf /var/lib/apt/lists/*
 
 # Create a non-root user for the container
@@ -139,7 +141,9 @@ USER appuser
 # Expose the application port
 EXPOSE 8848
 
-# Health check
+# Health check (declared again as HealthCmd= in the app quadlet: an image
+# built with the OCI manifest format keeps this in its history but not in its
+# config, so the container needs it passed on the command line)
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
     CMD curl -f http://localhost:8848/health || exit 1
 
