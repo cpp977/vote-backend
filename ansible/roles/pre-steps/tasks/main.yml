@@ -7,7 +7,13 @@
   ansible.builtin.command: id -n -u
   register: vote_backend_container_user_full
   changed_when: false
-  tags: [maintenance, db]
+  # `monitoring` is in the list so `--tags monitoring` works on its own: the
+  # beszel role needs vote_backend_container_user and does not derive it itself.
+  tags: [maintenance, db, monitoring]
 
 - ansible.builtin.set_fact:
     vote_backend_container_user: "{{ vote_backend_container_user_full.stdout }}"
+  # Tagged for the same reason as the lookup above: without it `--tags
+  # monitoring` runs the lookup but skips the fact, leaving
+  # vote_backend_container_user undefined for the beszel role.
+  tags: [maintenance, db, monitoring]

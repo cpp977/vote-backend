@@ -1,0 +1,669 @@
+---
+# roles/beszel/tasks/main.yml
+#
+# Deploys Beszel as two native systemd USER services:
+#   beszel-hub.service    - UI, history, alert rules (loopback: 127.0.0.1:8090)
+#   beszel-agent.service  - the sensor; connects OUT to the hub over loopback
+#
+# Why native and not containers: a container agent would need a container-to-host
+# path to read /proc, the cgroup hierarchy and the rootless podman socket, and
+# without Network=host it would only see its own network namespace. As a user
+# service it reads the host directly and shares the user systemd bus with the
+# quadlets.
+#
+# Nothing here needs a package or a container: two static Go binaries from the
+# pinned release, verified against the sha256 in group_vars.
+#
+# Bootstrap is fully automated - no UI step:
+#   the role renders the hub's config.yml (which declares the system AND its
+#   fingerprint token) and hands the same token to the agent, then creates the
+#   admin account with `beszel superuser upsert`.
+
+- name: Assert required variables are defined
+  ansible.builtin.assert:
+    that:
+      - vote_backend_beszel_version is defined
+      - vote_backend_beszel_install_dir is defined
+      - vote_backend_beszel_data_dir is defined
+      - vote_backend_beszel_config_dir is defined
+      - vote_backend_beszel_hub_address is defined
+      - vote_backend_beszel_agent_port is defined
+      - vote_backend_uid is defined
+      - vote_backend_container_user is defined
+    fail_msg: >-
+      beszel role requires the vote_backend_beszel_* variables to be set in
+      the inventory (group_vars/host_vars)
+  tags: [monitoring, beszel]
+
+- name: Assert the host architecture has a release asset
+  ansible.builtin.assert:
+    that:
+      - vote_backend_beszel_arch | length > 0
+      - vote_backend_beszel_hub_sha256[vote_backend_beszel_arch] is defined
+      - vote_backend_beszel_agent_sha256[vote_backend_beszel_arch] is defined
+    fail_msg: >-
+      No Beszel release asset (or no pinned sha256) for architecture
+      {{ ansible_facts['architecture'] }}. Add the architecture to
+      vote_backend_beszel_arch_map and pin the two checksums, or set
+      vote_backend_beszel_enabled: false.
+  tags: [monitoring, beszel]
+
+- name: Set fact for XDG_RUNTIME_DIR used by user-scope systemd calls
+  ansible.builtin.set_fact:
+    beszel_xdg_runtime_dir: "/run/user/{{ vote_backend_uid }}"
+  tags: [monitoring, beszel]
+
+# --- Prerequisites ---------------------------------------------------------
+# None of these is fatal: the hub and the containers still report, only the
+# per-container CPU/memory breakdown depends on cgroup delegation.
+
+# slurp, not `cat` through the command module: the path is one long token and a
+# folded free-form string would put a space in the middle of it.
+- name: Read the cgroup controllers delegated to the user slice
+  ansible.builtin.slurp:
+    src: "/sys/fs/cgroup/user.slice/user-{{ vote_backend_uid }}.slice/user@{{ vote_backend_uid }}.service/cgroup.controllers"
+  register: beszel_cgroup_controllers_file
+  failed_when: false
+  tags: [monitoring, beszel]
+
+- name: Set fact for the delegated cgroup controllers
+  ansible.builtin.set_fact:
+    beszel_cgroup_controllers:
+      # `failed_when: false` rewrites `failed` to false, so the presence of the
+      # content key is what tells a successful read from a failed one.
+      readable: "{{ 'content' in beszel_cgroup_controllers_file }}"
+      error: "{{ beszel_cgroup_controllers_file.msg | default('') }}"
+      content: "{{ beszel_cgroup_controllers_file.content | default('') | b64decode | trim }}"
+  tags: [monitoring, beszel]
+
+# Three distinct outcomes, and the difference matters: an unreadable path means
+# there is no user slice for that uid (wrong uid, or no session and no linger),
+# an empty file means the slice exists but the parent has no controllers enabled
+# in its subtree_control, and a list without cpu/memory means partial delegation.
+- name: Report the cgroup delegation state
+  ansible.builtin.debug:
+    msg: >-
+      {% if not beszel_cgroup_controllers.readable %}Could not read
+      /sys/fs/cgroup/user.slice/user-{{ vote_backend_uid }}.slice/user@{{
+      vote_backend_uid }}.service/cgroup.controllers:
+      {{ beszel_cgroup_controllers.error }}. There is no cgroup delegation to
+      inspect for uid {{ vote_backend_uid }} - check that this is the uid of
+      {{ vote_backend_container_user }} and that the user slice exists.
+      {% elif beszel_cgroup_controllers.content | length == 0 %}The user slice
+      exists but its cgroup.controllers is empty, so no controller is enabled in
+      the parent's subtree_control.
+      {% else %}Controllers delegated to the user slice:
+      {{ beszel_cgroup_controllers.content }}.{% endif %}
+      Beszel still reports host and container status either way, but
+      per-container CPU/memory needs cpu and memory here. Fix with a drop-in
+      /etc/systemd/system/user@.service.d/delegate.conf containing
+      Delegate=cpu cpuset io memory pids, then reload systemd and log out and in
+      (the delegation is applied when the user slice is created).
+  when:
+    - >-
+      not beszel_cgroup_controllers.readable
+      or 'cpu' not in beszel_cgroup_controllers.content
+      or 'memory' not in beszel_cgroup_controllers.content
+  tags: [monitoring, beszel]
+
+- name: Check linger status for the container user
+  ansible.builtin.command: loginctl show-user {{ vote_backend_container_user }} --property=Linger
+  register: beszel_linger_status
+  changed_when: false
+  failed_when: false
+  tags: [monitoring, beszel]
+
+# User services only run while a session exists unless lingering is enabled -
+# without it the monitoring dies at logout and never comes back at boot.
+- name: Enable lingering for the container user
+  ansible.builtin.command: loginctl enable-linger {{ vote_backend_container_user }}
+  changed_when: true
+  when: "'Linger=yes' not in beszel_linger_status.stdout | default('')"
+  tags: [monitoring, beszel]
+
+- name: Enable and start podman.socket (user scope)
+  ansible.builtin.systemd_service:
+    name: podman.socket
+    state: started
+    enabled: true
+    scope: user
+  environment:
+    XDG_RUNTIME_DIR: "{{ beszel_xdg_runtime_dir }}"
+  tags: [monitoring, beszel]
+
+# --- Directories -----------------------------------------------------------
+
+- name: Ensure the install, data and config directories exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0755"
+  loop:
+    - "{{ vote_backend_beszel_install_dir }}"
+    - "{{ vote_backend_beszel_data_dir }}"
+  tags: [monitoring, beszel]
+
+# 0700: holds the agent token and the hub admin password.
+- name: Ensure the beszel config directory exists
+  ansible.builtin.file:
+    path: "{{ vote_backend_beszel_config_dir }}"
+    state: directory
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0700"
+  tags: [monitoring, beszel]
+
+- name: Check whether the hub database already exists
+  ansible.builtin.stat:
+    path: "{{ vote_backend_beszel_data_dir }}/data.db"
+  register: beszel_hub_db
+  tags: [monitoring, beszel]
+
+# --- Secrets ---------------------------------------------------------------
+# Generated once, then read back from disk: idempotent, and no secret is
+# committed. An inventory variable (e.g. a vaulted one) always wins.
+
+- name: Read the persisted agent token
+  ansible.builtin.slurp:
+    src: "{{ vote_backend_beszel_config_dir }}/agent-token"
+  register: beszel_agent_token_file
+  failed_when: false
+  no_log: true
+  tags: [monitoring, beszel]
+
+- name: Read the persisted hub admin password
+  ansible.builtin.slurp:
+    src: "{{ vote_backend_beszel_config_dir }}/hub-admin-password"
+  register: beszel_hub_admin_password_file
+  failed_when: false
+  no_log: true
+  tags: [monitoring, beszel]
+
+- name: Resolve the agent token
+  ansible.builtin.set_fact:
+    beszel_agent_token: >-
+      {{ vote_backend_beszel_agent_token
+         if vote_backend_beszel_agent_token | length > 0
+         else (beszel_agent_token_file.content | b64decode | trim
+               if beszel_agent_token_file.content | default('') | length > 0
+               else lookup('ansible.builtin.password', '/dev/null',
+                           length=48, chars='ascii_letters,digits')) }}
+  no_log: true
+  tags: [monitoring, beszel]
+
+- name: Resolve the hub admin password
+  ansible.builtin.set_fact:
+    beszel_hub_admin_password: >-
+      {{ vote_backend_beszel_hub_admin_password
+         if vote_backend_beszel_hub_admin_password | length > 0
+         else (beszel_hub_admin_password_file.content | b64decode | trim
+               if beszel_hub_admin_password_file.content | default('') | length > 0
+               else lookup('ansible.builtin.password', '/dev/null',
+                           length=32, chars='ascii_letters,digits')) }}
+  no_log: true
+  tags: [monitoring, beszel]
+
+- name: Remember the agent token
+  ansible.builtin.copy:
+    content: "{{ beszel_agent_token }}\n"
+    dest: "{{ vote_backend_beszel_config_dir }}/agent-token"
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0600"
+  register: beszel_agent_token_state
+  no_log: true
+  tags: [monitoring, beszel]
+
+- name: Remember the hub admin password
+  ansible.builtin.copy:
+    content: "{{ beszel_hub_admin_password }}\n"
+    dest: "{{ vote_backend_beszel_config_dir }}/hub-admin-password"
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0600"
+  register: beszel_hub_admin_password_state
+  no_log: true
+  tags: [monitoring, beszel]
+
+# --- Binaries --------------------------------------------------------------
+# The release tarballs carry unversioned filenames (beszel, beszel-agent), so
+# each version is unpacked into its own directory and the binary is copied into
+# place from there: `unarchive` straight into the install dir could not be
+# guarded by `creates` on a version bump, and would report changed on every run.
+
+# unarchive refuses a destination that does not exist yet.
+- name: Ensure the per-version download directory exists
+  ansible.builtin.file:
+    path: "{{ vote_backend_beszel_install_dir }}/.beszel-{{ vote_backend_beszel_version }}"
+    state: directory
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0755"
+  tags: [monitoring, beszel]
+
+- name: Download the beszel hub release
+  ansible.builtin.get_url:
+    url: "{{ vote_backend_beszel_release_base_url }}/v{{ vote_backend_beszel_version }}/beszel_linux_{{ vote_backend_beszel_arch }}.tar.gz"
+    dest: "{{ vote_backend_beszel_install_dir }}/.beszel-{{ vote_backend_beszel_version }}/beszel_linux_{{ vote_backend_beszel_arch }}.tar.gz"
+    checksum: "sha256:{{ vote_backend_beszel_hub_sha256[vote_backend_beszel_arch] }}"
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0644"
+  register: beszel_hub_download
+  tags: [monitoring, beszel]
+
+- name: Download the beszel agent release
+  ansible.builtin.get_url:
+    url: "{{ vote_backend_beszel_release_base_url }}/v{{ vote_backend_beszel_version }}/beszel-agent_linux_{{ vote_backend_beszel_arch }}.tar.gz"
+    dest: "{{ vote_backend_beszel_install_dir }}/.beszel-{{ vote_backend_beszel_version }}/beszel-agent_linux_{{ vote_backend_beszel_arch }}.tar.gz"
+    checksum: "sha256:{{ vote_backend_beszel_agent_sha256[vote_backend_beszel_arch] }}"
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0644"
+  register: beszel_agent_download
+  tags: [monitoring, beszel]
+
+# get_url with a checksum is idempotent: it skips a file that already matches,
+# so the unpack below only runs when the pinned release actually changed.
+# remote_src is true because get_url put the tarball on the TARGET: with the
+# default (false) unarchive looks for it on the controller, which only works
+# when controller and target are the same host (deploy-local) and fails on an
+# SSH target with "Could not find or access ... on the Ansible Controller".
+- name: Unpack the beszel release
+  ansible.builtin.unarchive:
+    src: "{{ vote_backend_beszel_install_dir }}/.beszel-{{ vote_backend_beszel_version }}/{{ item }}_linux_{{ vote_backend_beszel_arch }}.tar.gz"
+    dest: "{{ vote_backend_beszel_install_dir }}/.beszel-{{ vote_backend_beszel_version }}"
+    remote_src: true
+    creates: "{{ vote_backend_beszel_install_dir }}/.beszel-{{ vote_backend_beszel_version }}/{{ item }}"
+  loop:
+    - beszel
+    - beszel-agent
+  loop_control:
+    label: "{{ item }}"
+  tags: [monitoring, beszel]
+
+# copy is content aware, so this only reports changed when the version (or the
+# mode) actually moved.
+- name: Install the binaries
+  ansible.builtin.copy:
+    src: "{{ vote_backend_beszel_install_dir }}/.beszel-{{ vote_backend_beszel_version }}/{{ item }}"
+    dest: "{{ vote_backend_beszel_install_dir }}/{{ item }}"
+    remote_src: true
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0755"
+  loop:
+    - beszel
+    - beszel-agent
+  loop_control:
+    label: "{{ item }}"
+  register: beszel_binaries
+  tags: [monitoring, beszel]
+
+# --- Hub SSH keypair -------------------------------------------------------
+# The agent refuses to start without a public key, in every mode: KEY is loaded
+# before the WebSocket/SSH decision (internal/cmd/agent/agent.go). The value it
+# wants is the hub's public key, and the hub keeps its keypair in
+# <data dir>/id_ed25519 (internal/hub/hub.go, GetSSHKey), parsing an existing
+# file rather than overwriting it. So the role creates the pair once and hands
+# the public half to the agent - which also means the hub and agent stay
+# consistent if SSH mode is ever used.
+
+- name: Create the hub SSH keypair
+  ansible.builtin.command:
+    cmd: >-
+      ssh-keygen -t ed25519 -f {{ vote_backend_beszel_data_dir }}/id_ed25519
+      -N '' -C beszel-hub@{{ vote_backend_beszel_system_name }}
+    creates: "{{ vote_backend_beszel_data_dir }}/id_ed25519"
+  tags: [monitoring, beszel]
+
+- name: Read the hub public key
+  ansible.builtin.command:
+    cmd: ssh-keygen -y -f {{ vote_backend_beszel_data_dir }}/id_ed25519
+  register: beszel_hub_keypair
+  changed_when: false
+  tags: [monitoring, beszel]
+
+- name: Set fact for the hub public key
+  ansible.builtin.set_fact:
+    beszel_hub_public_key: "{{ beszel_hub_keypair.stdout | trim }}"
+  tags: [monitoring, beszel]
+
+# --- Hub configuration -----------------------------------------------------
+
+- name: Render the hub environment file
+  ansible.builtin.template:
+    src: beszel-hub.env.j2
+    dest: "{{ vote_backend_beszel_config_dir }}/beszel-hub.env"
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0600"
+  register: beszel_hub_env
+  no_log: true
+  tags: [monitoring, beszel]
+
+- name: Render the agent environment file
+  ansible.builtin.template:
+    src: beszel-agent.env.j2
+    dest: "{{ vote_backend_beszel_config_dir }}/beszel-agent.env"
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0600"
+  register: beszel_agent_env
+  no_log: true
+  tags: [monitoring, beszel]
+
+# --- Units -----------------------------------------------------------------
+
+- name: Render the systemd user units
+  ansible.builtin.template:
+    src: "{{ item }}"
+    dest: "{{ ansible_facts['env']['XDG_CONFIG_HOME'] | default(ansible_facts['env']['HOME'] ~ '/.config') }}/systemd/user/{{ item | basename | replace('.j2', '') }}"
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0644"
+  loop:
+    - beszel-hub.service.j2
+    - beszel-agent.service.j2
+  loop_control:
+    label: "{{ item | basename }}"
+  register: beszel_units
+  tags: [monitoring, beszel]
+
+# --- Admin account ---------------------------------------------------------
+# `superuser upsert` opens the hub database directly, so the hub must not be
+# running while it runs. On a first install it is not started yet; later runs
+# only get here when the password actually rotated.
+
+- name: Stop the hub before touching its database
+  ansible.builtin.systemd_service:
+    name: beszel-hub.service
+    state: stopped
+    scope: user
+  environment:
+    XDG_RUNTIME_DIR: "{{ beszel_xdg_runtime_dir }}"
+  when:
+    - beszel_hub_db.stat.exists
+    - beszel_hub_admin_password_state.changed | default(false)
+  tags: [monitoring, beszel]
+
+- name: Create or update the hub admin account
+  ansible.builtin.command:
+    cmd: >-
+      {{ vote_backend_beszel_install_dir }}/beszel superuser upsert
+      {{ vote_backend_beszel_hub_admin_email }} {{ beszel_hub_admin_password }}
+      --dir {{ vote_backend_beszel_data_dir }}
+  register: beszel_hub_admin
+  changed_when: true
+  no_log: true
+  when: >-
+    not beszel_hub_db.stat.exists
+    or (beszel_hub_admin_password_state.changed | default(false))
+  tags: [monitoring, beszel]
+
+# --- Lifecycle -------------------------------------------------------------
+
+- name: Reload the systemd user daemon
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+    scope: user
+  environment:
+    XDG_RUNTIME_DIR: "{{ beszel_xdg_runtime_dir }}"
+  when: beszel_units.changed | default(false)
+  tags: [monitoring, beszel]
+
+# A systems file the hub cannot apply is fatal: config.SyncSystems is bound to
+# OnServe and its error is returned from there, so the process exits and
+# systemd restarts it - forever. That is exactly the state a run leaves behind
+# when the file was rendered before an owner existed ("users: cannot be blank").
+# An ABSENT file is harmless (the sync returns early and, importantly, deletes
+# nothing), so drop a stale one before starting and re-render it below, once
+# the owner exists. A hub that answers is left alone, which keeps the steady
+# state to a single restart.
+- name: Check whether the hub is answering
+  ansible.builtin.uri:
+    url: "http://{{ vote_backend_beszel_hub_address }}/api/health"
+    method: GET
+    status_code: [200]
+    timeout: 5
+  register: beszel_hub_preprobe
+  failed_when: false
+  tags: [monitoring, beszel]
+
+- name: Remove the systems file when the hub is not running
+  ansible.builtin.file:
+    path: "{{ vote_backend_beszel_data_dir }}/config.yml"
+    state: absent
+  when: beszel_hub_preprobe.status | default(0) != 200
+  tags: [monitoring, beszel]
+
+- name: Enable and start the beszel hub
+  ansible.builtin.systemd_service:
+    name: beszel-hub.service
+    state: started
+    enabled: true
+    scope: user
+  environment:
+    XDG_RUNTIME_DIR: "{{ beszel_xdg_runtime_dir }}"
+  tags: [monitoring, beszel]
+
+# --- First user ------------------------------------------------------------
+# The hub's config.yml sync assigns the system to the first user in the `users`
+# collection and refuses a system with an empty user list ("users: cannot be
+# blank"). A superuser does not count - it lives in `_superusers` - and
+# anonymous registration is disabled (users.createRule is null unless
+# USER_CREATION=true), so the first account has to be created through the API
+# with the superuser credentials this role just set. Only after that does the
+# systems file render, which is why it is not rendered with the other files.
+
+- name: Wait for the hub API
+  ansible.builtin.uri:
+    url: "http://{{ vote_backend_beszel_hub_address }}/api/health"
+    method: GET
+    status_code: [200]
+    timeout: 10
+  register: beszel_hub_api
+  until: beszel_hub_api.status | default(0) == 200
+  retries: 15
+  delay: 2
+  failed_when: false
+  tags: [monitoring, beszel]
+
+# Without this the failure is just "connection refused" after 30s, which says
+# nothing about why. The journal usually does.
+- name: Read the hub journal when it did not come up
+  ansible.builtin.command:
+    cmd: journalctl --user -u beszel-hub.service -n 30 --no-pager
+  register: beszel_hub_journal
+  changed_when: false
+  failed_when: false
+  when: beszel_hub_api.status | default(0) != 200
+  tags: [monitoring, beszel]
+
+- name: Fail when the hub does not answer
+  ansible.builtin.fail:
+    msg: >-
+      The beszel hub does not answer on
+      http://{{ vote_backend_beszel_hub_address }}/api/health (status {{
+      beszel_hub_api.status | default('none') }}). Last journal lines:
+      {{ beszel_hub_journal.stdout | default('(no journal)') }}
+  when: beszel_hub_api.status | default(0) != 200
+  tags: [monitoring, beszel]
+
+- name: Authenticate as the hub superuser
+  ansible.builtin.uri:
+    url: "http://{{ vote_backend_beszel_hub_address }}/api/collections/_superusers/auth-with-password"
+    method: POST
+    body_format: json
+    body:
+      identity: "{{ vote_backend_beszel_hub_admin_email }}"
+      password: "{{ beszel_hub_admin_password }}"
+    status_code: [200]
+    timeout: 30
+  register: beszel_hub_auth
+  no_log: true
+  tags: [monitoring, beszel]
+
+- name: List the hub users
+  ansible.builtin.uri:
+    url: "http://{{ vote_backend_beszel_hub_address }}/api/collections/users/records?perPage=1"
+    method: GET
+    headers:
+      Authorization: "{{ beszel_hub_auth.json.token }}"
+    status_code: [200]
+    timeout: 30
+  register: beszel_hub_users
+  tags: [monitoring, beszel]
+
+- name: Create the first hub user
+  ansible.builtin.uri:
+    url: "http://{{ vote_backend_beszel_hub_address }}/api/collections/users/records"
+    method: POST
+    body_format: json
+    body:
+      email: "{{ vote_backend_beszel_hub_admin_email }}"
+      password: "{{ beszel_hub_admin_password }}"
+      passwordConfirm: "{{ beszel_hub_admin_password }}"
+      role: "{{ vote_backend_beszel_first_user_role }}"
+      verified: true
+    headers:
+      Authorization: "{{ beszel_hub_auth.json.token }}"
+    status_code: [200, 201]
+    timeout: 30
+  register: beszel_hub_first_user
+  no_log: true
+  when: beszel_hub_users.json.totalItems | default(0) | int == 0
+  tags: [monitoring, beszel]
+
+# The hub reads config.yml on every start and deletes systems that are not in
+# it, so the system definition lives in version control instead of the UI. The
+# token below is the system's fingerprint token - the same value the agent
+# presents - which is what makes the bootstrap automatic.
+- name: Render the hub systems file
+  ansible.builtin.template:
+    src: config.yml.j2
+    dest: "{{ vote_backend_beszel_data_dir }}/config.yml"
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0600"
+  register: beszel_hub_config
+  tags: [monitoring, beszel]
+
+- name: Enable and start the beszel agent
+  ansible.builtin.systemd_service:
+    name: beszel-agent.service
+    state: started
+    enabled: true
+    scope: user
+  environment:
+    XDG_RUNTIME_DIR: "{{ beszel_xdg_runtime_dir }}"
+  tags: [monitoring, beszel]
+
+# The hub only reads config.yml at start, so the question is not just "did the
+# file change" but "does the hub actually have the system". A run that rendered
+# the file while the hub was already running - or one whose restart was skipped
+# - leaves the file present and the hub unaware, which is a stable state that
+# no later run would fix on its own. So probe first and restart when the system
+# is missing, whatever the change flags say.
+- name: Check whether the hub knows the system
+  ansible.builtin.uri:
+    url: "http://{{ vote_backend_beszel_hub_address }}/api/collections/systems/records?perPage=1"
+    method: GET
+    headers:
+      Authorization: "{{ beszel_hub_auth.json.token }}"
+    status_code: [200]
+    timeout: 30
+  register: beszel_hub_systems
+  failed_when: false
+  tags: [monitoring, beszel]
+
+- name: Restart the hub when its configuration changed
+  ansible.builtin.systemd_service:
+    name: beszel-hub.service
+    state: restarted
+    scope: user
+  environment:
+    XDG_RUNTIME_DIR: "{{ beszel_xdg_runtime_dir }}"
+  when:
+    - >-
+      beszel_hub_config.changed | default(false)
+      or beszel_hub_env.changed | default(false)
+      or beszel_units.changed | default(false)
+      or beszel_binaries.changed | default(false)
+      or beszel_hub_first_user.changed | default(false)
+      or beszel_hub_systems.json.totalItems | default(0) | int == 0
+  tags: [monitoring, beszel]
+
+- name: Restart the agent when its configuration changed
+  ansible.builtin.systemd_service:
+    name: beszel-agent.service
+    state: restarted
+    scope: user
+  environment:
+    XDG_RUNTIME_DIR: "{{ beszel_xdg_runtime_dir }}"
+  when:
+    - >-
+      beszel_agent_env.changed | default(false)
+      or beszel_units.changed | default(false)
+      or beszel_binaries.changed | default(false)
+  tags: [monitoring, beszel]
+
+# The sync happens at hub start, so give it a moment before concluding.
+- name: Verify the hub knows the system
+  ansible.builtin.uri:
+    url: "http://{{ vote_backend_beszel_hub_address }}/api/collections/systems/records?perPage=1"
+    method: GET
+    headers:
+      Authorization: "{{ beszel_hub_auth.json.token }}"
+    status_code: [200]
+    timeout: 30
+  register: beszel_hub_systems_final
+  until: beszel_hub_systems_final.json.totalItems | default(0) | int > 0
+  retries: 5
+  delay: 2
+  failed_when: false
+  tags: [monitoring, beszel]
+
+- name: Read the hub journal when it still has no system
+  ansible.builtin.command:
+    cmd: journalctl --user -u beszel-hub.service -n 40 --no-pager
+  register: beszel_hub_systems_journal
+  changed_when: false
+  failed_when: false
+  when: beszel_hub_systems_final.json.totalItems | default(0) | int == 0
+  tags: [monitoring, beszel]
+
+- name: Fail when the hub has no system
+  ansible.builtin.fail:
+    msg: >-
+      The hub is up but reports no systems, so it did not apply
+      {{ vote_backend_beszel_data_dir }}/config.yml. Hub journal:
+      {{ beszel_hub_systems_journal.stdout | default('(no journal)') }}
+  when: beszel_hub_systems_final.json.totalItems | default(0) | int == 0
+  tags: [monitoring, beszel]
+
+# --- Remote access ---------------------------------------------------------
+
+- name: Check the current tailscale serve configuration
+  ansible.builtin.command: tailscale serve status --json
+  register: beszel_tailscale_status
+  changed_when: false
+  failed_when: false
+  when: vote_backend_beszel_tailscale_serve_enabled | bool
+  tags: [monitoring, beszel]
+
+# The hub stays bound to 127.0.0.1; tailscale terminates TLS on the tailnet
+# interface and proxies to it. nginx is not in the monitoring path.
+- name: Expose the hub on the tailnet
+  ansible.builtin.command:
+    cmd: >-
+      tailscale serve --bg --yes
+      --https={{ vote_backend_beszel_tailscale_https_port }}
+      http://{{ vote_backend_beszel_hub_address }}
+  when:
+    - vote_backend_beszel_tailscale_serve_enabled | bool
+    - beszel_tailscale_status.rc | default(1) == 0
+    - "'\"' ~ vote_backend_beszel_tailscale_https_port ~ '\"' not in beszel_tailscale_status.stdout | default('')"
+  changed_when: true
+  tags: [monitoring, beszel]
+
+- name: Report the monitoring URL
+  ansible.builtin.debug:
+    msg: >-
+      Beszel hub: https://{{ ansible_facts['hostname'] }}.<tailnet>.ts.net
+      :{{ vote_backend_beszel_tailscale_https_port }}
+      (admin {{ vote_backend_beszel_hub_admin_email }}, password in
+      {{ vote_backend_beszel_config_dir }}/hub-admin-password).
+      Agent token: {{ vote_backend_beszel_config_dir }}/agent-token
+  when: vote_backend_beszel_tailscale_serve_enabled | bool
+  tags: [monitoring, beszel]

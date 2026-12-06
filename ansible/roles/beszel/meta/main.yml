@@ -1,0 +1,14 @@
+---
+galaxy_info:
+  description: >-
+    Deploys Beszel (hub + agent) as native systemd user services from the
+    pinned upstream release tarballs: host and container metrics, history and
+    alert rules, reachable over the tailnet via `tailscale serve`. No
+    container, no package, no container-to-host network path.
+  author: vote-backend
+  license: MIT
+  min_ansible_version: "2.14"
+  # Nothing here is distro specific: the role installs two static binaries and
+  # two user units, no packages. Arch is the deployment target.
+
+dependencies: []

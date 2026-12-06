@@ -1,0 +1,43 @@
+# Managed by Ansible (roles/beszel) - local edits are overwritten.
+[Unit]
+Description=Beszel hub (host metrics, history, alert rules)
+Documentation=https://beszel.dev
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Bound to loopback on purpose: the tailnet reaches it through `tailscale serve`,
+# nothing else does.
+# The encryption flag is appended inline rather than through a Jinja block tag:
+# systemd has no line continuation here, and a block tag eats the newline that
+# would separate ExecStart from EnvironmentFile.
+ExecStart={{ vote_backend_beszel_install_dir }}/beszel serve --http {{ vote_backend_beszel_hub_address }} --dir {{ vote_backend_beszel_data_dir }} {{ '--encryptionEnv BESZEL_ENCRYPTION_KEY' if vote_backend_beszel_encryption_key | length > 0 else '' }}
+EnvironmentFile={{ vote_backend_beszel_config_dir }}/beszel-hub.env
+WorkingDirectory={{ vote_backend_beszel_data_dir }}
+Restart=always
+RestartSec=5
+{% if vote_backend_beszel_hardening | bool %}
+
+# The hub only ever writes into its own data directory.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths={{ vote_backend_beszel_data_dir }}
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+UMask=0077
+{% endif %}
+
+[Install]
+WantedBy=default.target

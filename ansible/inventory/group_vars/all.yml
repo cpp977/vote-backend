@@ -165,6 +165,102 @@ vote_backend_allowed_origin: ""
 
 vote_backend_jwt_secret_key: "{{ vault_jwt_secret_key }}"
 
+# --- Monitoring: Beszel (roles/beszel) -------------------------------------
+# The hub (UI, history, alert rules) and the agent (the sensor that reads
+# /proc, cgroups and the rootless podman socket) both run as native systemd
+# USER services, not in containers: that keeps the container-to-host path out
+# of the design, gives host-accurate network stats, and lets the agent reach
+# the same user systemd bus the quadlets live on. The agent connects OUT to the
+# hub over loopback (WebSocket mode), so the hub needs no route to the agent.
+#
+# Set to false to skip the role entirely (the integration-test playbook does
+# not list it at all, and the deploy playbooks gate it on this flag).
+vote_backend_beszel_enabled: true
+
+# Pinned upstream release. Both tarballs are unversioned filenames inside the
+# release, so the version and the two checksums below are bumped together -
+# `get_url` fails closed on a checksum mismatch, which is the point.
+vote_backend_beszel_version: "0.21.2"
+vote_backend_beszel_release_base_url: "https://github.com/henrygd/beszel/releases/download"
+# sha256 of beszel_linux_<arch>.tar.gz (hub) and beszel-agent_linux_<arch>.tar.gz
+# (agent) for vote_backend_beszel_version. Take them from
+# beszel_<version>_checksums.txt in the same release.
+vote_backend_beszel_hub_sha256:
+  amd64: "7d0b8d9547e36aa05230763fed3d9b75fb5a72e37b9d813712ba1c0c21fed045"
+  arm64: "884f8b16b80032f2782ceead2cae8aaab020232d7277e724cd17bca2b8ef8327"
+vote_backend_beszel_agent_sha256:
+  amd64: "0359a4c3b9d800ba865b2be4081c7f0df8ba29a8c5c0ac76e72f490f28496909"
+  arm64: "4f5dcea27c3f9e2ba30218e7d7039f4df548ded1c470df9eefe00975722aad13"
+# Release asset architecture suffix. Only architectures that actually ship
+# tarballs are listed; anything else fails the role's assertion rather than
+# downloading a 404.
+vote_backend_beszel_arch_map:
+  x86_64: amd64
+  aarch64: arm64
+  armv7l: armv7
+  armv6l: armv6
+  armv5l: armv5
+  ppc64le: ppc64le
+  riscv64: riscv64
+vote_backend_beszel_arch: "{{ vote_backend_beszel_arch_map[ansible_facts['architecture']] | default('') }}"
+
+# Install locations (rootless, no packages, no containers).
+vote_backend_beszel_install_dir: "{{ ansible_facts['env']['HOME'] }}/.local/bin"
+# Hub data directory: the PocketBase database, and the config.yml the role
+# renders. Losing it loses history and alert rules; losing the encryption key
+# (only used when vote_backend_beszel_encryption_key is set) loses the settings.
+vote_backend_beszel_data_dir: "{{ ansible_facts['env']['HOME'] }}/.local/share/beszel"
+# Where the generated agent token and hub admin password are remembered, so a
+# re-run is idempotent without committing secrets to the repository.
+vote_backend_beszel_config_dir: "{{ ansible_facts['env']['HOME'] }}/.config/beszel"
+
+# Loopback endpoints. The agent listens on nothing in WebSocket mode; the port
+# below is what the hub records for the system (and what SSH/binary mode would
+# use).
+vote_backend_beszel_hub_address: "127.0.0.1:8090"
+vote_backend_beszel_agent_port: 45876
+# Name the system carries in the hub UI.
+vote_backend_beszel_system_name: "{{ ansible_facts['hostname'] }}"
+
+# Secrets. Both are generated once and then read back from
+# vote_backend_beszel_config_dir, so the role is idempotent and no secret is
+# stored in the repository. Set either variable (e.g. from the vault) to
+# supply your own; the value then wins over the persisted one.
+#   - the agent token is the shared secret between hub and agent (it is the
+#     system's fingerprint token; the hub reads it from its config.yml)
+#   - the hub admin password is for the account created below
+vote_backend_beszel_agent_token: ""
+# The hub has two separate account types: a superuser (CLI/API, `_superusers`)
+# and the users that own systems (the `users` collection). The first user is
+# created through the API with these credentials, because the config.yml sync
+# refuses a system without an owner and anonymous registration is disabled.
+vote_backend_beszel_hub_admin_email: "admin@vote-backend.local"
+vote_backend_beszel_hub_admin_password: ""
+# Role of that first user: user, admin or readonly.
+vote_backend_beszel_first_user_role: "admin"
+# Optional 32-character key the hub uses to encrypt its settings at rest
+# (passed via --encryptionEnv). Leave empty to keep settings unencrypted; if
+# you set it, back it up with the data directory - without it the settings
+# cannot be decrypted.
+vote_backend_beszel_encryption_key: ""
+
+# systemd hardening for both units. The hub only ever writes into its data
+# directory, the agent only reads the host, so both can be sandboxed tightly.
+# Set to false if a future Beszel feature needs more room.
+vote_backend_beszel_hardening: true
+# Optional SERVICE_PATTERNS filter for the agent's systemd service monitoring.
+# Note that the agent talks to the SYSTEM bus, so the user units the quadlets
+# live in are not visible to it either way - container status is what covers
+# those. Empty means Beszel's default (*.service).
+vote_backend_beszel_systemd_service_patterns: ""
+
+# Expose the hub to the tailnet with `tailscale serve` (HTTPS on the tailnet
+# interface, backend stays bound to loopback). nginx is not involved.
+vote_backend_beszel_tailscale_serve_enabled: true
+# Host port of the tailnet HTTPS endpoint. 8443 is nginx's, so monitoring uses
+# 8091.
+vote_backend_beszel_tailscale_https_port: 8091
+
 # --- Service boot configuration ------------------------------------------
 # When true, quadlet services will be started automatically at boot.
 # For local development environments, set to false to prevent them from

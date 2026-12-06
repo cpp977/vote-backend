@@ -1,0 +1,21 @@
+# Managed by Ansible (roles/beszel) - local edits are overwritten.
+#
+# Read by the hub on every start. Systems that are not listed here are DELETED,
+# so this file is the single definition of what is monitored.
+#
+# `token` is the system's fingerprint token: the shared secret the agent
+# presents when it connects. Keeping it here (and in beszel-agent.env, rendered
+# from the same variable) is what makes the deployment automatic - no "add
+# system" in the UI, no key to copy into a vault.
+#
+# host/port are what the hub records for the system. In WebSocket mode the agent
+# connects out to the hub, so the hub never dials this address; it is still what
+# the UI shows and what the binary/SSH agent mode would use.
+systems:
+  - name: {{ vote_backend_beszel_system_name }}
+    host: {{ vote_backend_beszel_hub_address | regex_replace(':[0-9]+$', '') }}
+    port: {{ vote_backend_beszel_agent_port }}
+    token: {{ beszel_agent_token }}
+    # Empty means "the first user", which is the admin account created by this
+    # role. Listed explicitly so the intent survives a second user being added.
+    users: []

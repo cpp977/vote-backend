@@ -19,6 +19,8 @@
 #   7. Creates the database roles and applies the migrations in migrations/ with
 #      golang-migrate, upgrading an existing database in place (see AGENTS.md,
 #      "Database migrations")
+#   8. Deploys Beszel (hub + agent) as native systemd user services and exposes
+#      the hub over the tailnet (see roles/beszel)
 #
 # The nginx reverse proxy terminates TLS for {{ vote_backend_acme_domain }} and
 # proxies to vote-backend. Point the public DNS name {{ vote_backend_acme_domain }}
@@ -70,3 +72,5 @@
     - role: systemd
     - role: db-users
     - role: db-migrate
+    - role: beszel
+      when: vote_backend_beszel_enabled | bool

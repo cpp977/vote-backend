@@ -1,0 +1,42 @@
+# Managed by Ansible (roles/beszel) - local edits are overwritten.
+[Unit]
+Description=Beszel agent (host and container metrics sensor)
+Documentation=https://beszel.dev
+# The agent dials out to the hub in WebSocket mode, so it is useless without it.
+After=beszel-hub.service
+Wants=beszel-hub.service
+
+[Service]
+Type=simple
+# No LISTEN and no KEY: the agent connects out to HUB_URL (see the env file), so
+# the hub needs no route to the agent and no port is opened.
+ExecStart={{ vote_backend_beszel_install_dir }}/beszel-agent
+EnvironmentFile={{ vote_backend_beszel_config_dir }}/beszel-agent.env
+WorkingDirectory={{ vote_backend_beszel_config_dir }}
+Restart=always
+RestartSec=5
+{% if vote_backend_beszel_hardening | bool %}
+
+# The agent reads the host and writes only its fingerprint.
+# ProtectControlGroups is deliberately NOT set: the cgroup hierarchy is where
+# per-container CPU/memory comes from.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths={{ vote_backend_beszel_config_dir }}
+ProtectKernelTunables=true
+ProtectKernelModules=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+UMask=0077
+{% endif %}
+
+[Install]
+WantedBy=default.target

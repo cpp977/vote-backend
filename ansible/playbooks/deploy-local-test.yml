@@ -32,6 +32,9 @@
     # Always rebuild the image so integration tests exercise the *current*
     # source tree rather than a stale image left over from an earlier deploy.
     vote_backend_rebuild_image: true
+    # No monitoring in the test deployment: it is torn down and recreated on
+    # every run, and a hub that restarts with it would only add noise.
+    vote_backend_beszel_enabled: false
 
   roles:
     - role: pre-steps

@@ -15,6 +15,8 @@
 #   5. Starts and enables the database, backend, and nginx services
 #   6. Creates the database roles and applies the migrations in migrations/ with
 #      golang-migrate (an existing database is upgraded in place, never rebuilt)
+#   7. Deploys Beszel (hub + agent) as native systemd user services and exposes
+#      the hub over the tailnet on port 8091 (see roles/beszel)
 #
 # The demo/fixture data from seed/ is deliberately NOT loaded here: a
 # persistent deployment starts with an empty database and no users. Create the
@@ -44,3 +46,5 @@
     - role: systemd
     - role: db-users
     - role: db-migrate
+    - role: beszel
+      when: vote_backend_beszel_enabled | bool
