@@ -12,6 +12,10 @@
  *  User endpoint:
  *    DELETE /users/me/delete    – delete the authenticated user's own account
  *                                 (JwtAuthFilter-protected).
+ *
+ *  Unrestricted endpoints:
+ *    GET /version - version baked into the binary at configure time.
+ *    GET /health - liveness/readiness probe, includes a DB round trip.
  */
 
 #include "vote-backend/controllers/UserController.hpp"
@@ -350,4 +354,41 @@ void UserController::get_version(
   Json::Value ret;
   ret["version"] = VOTE_BACKEND_VERSION;
   cb(HttpResponse::newHttpJsonResponse(ret));
+}
+
+void UserController::get_health(
+    const HttpRequestPtr& req,
+    std::function<void(const HttpResponsePtr&)>&& cb) {
+  (void)req;  // unused
+
+  auto dbClient = app().getDbClient();
+  auto callbackPtr =
+      std::make_shared<std::function<void(const HttpResponsePtr&)>>(
+          std::move(cb));
+
+  // A trivial round trip, not a bare 200: the process answering while the
+  // database is gone is exactly the state a monitor has to see. The probe is
+  // expected to run every 30s or so, so the query must stay this cheap.
+  dbClient->execSqlAsync(
+      "SELECT 1",
+      [callbackPtr](const Result& r) {
+        (void)r;
+        Json::Value ret;
+        ret["status"] = "ok";
+        auto resp = HttpResponse::newHttpJsonResponse(ret);
+        // A probe result must never be served from a cache.
+        resp->addHeader("Cache-Control", "no-store");
+        (*callbackPtr)(resp);
+      },
+      [callbackPtr](const DrogonDbException& e) {
+        // Details go to the log only; the probe just needs the status code.
+        LOG_ERROR << fmt::format("UserController::get_health DB error: {}",
+                                 e.base().what());
+        Json::Value ret;
+        ret["status"] = "error";
+        auto resp = HttpResponse::newHttpJsonResponse(ret);
+        resp->setStatusCode(k503ServiceUnavailable);
+        resp->addHeader("Cache-Control", "no-store");
+        (*callbackPtr)(resp);
+      });
 }

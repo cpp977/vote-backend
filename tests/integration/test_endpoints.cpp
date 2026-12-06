@@ -168,6 +168,34 @@ TEST_CASE("GET /version answers the OPTIONS preflight") {
   CHECK(resp.status == 204);
 }
 
+// The health endpoint is what monitoring probes (and what the container image's
+// HEALTHCHECK uses), so it must be reachable without credentials and must
+// report the database round trip it performed.
+TEST_CASE("GET /health reports ok (unrestricted)") {
+  // No Authorization header: the endpoint is unrestricted.
+  auto resp = test_helpers::http_request("GET", "127.0.0.1", 8848, "/health",
+                                         "", "application/json");
+  CHECK(resp.status == 200);
+  CHECK(resp.json_body.is_object());
+  test_helpers::check_json_has_keys(resp.json_body, {"status"}, "GET /health");
+  CHECK(resp.json_body["status"].get<std::string>() == "ok");
+}
+
+TEST_CASE("GET /health ignores authentication state") {
+  // A bogus token must not turn the probe into a 401: no filter is attached,
+  // so the header is never inspected.
+  auto resp = test_helpers::http_request("GET", "127.0.0.1", 8848, "/health",
+                                         "", "application/json", "not-a-token");
+  CHECK(resp.status == 200);
+  CHECK(resp.json_body["status"].get<std::string>() == "ok");
+}
+
+TEST_CASE("GET /health answers the OPTIONS preflight") {
+  auto resp = test_helpers::http_request("OPTIONS", "127.0.0.1", 8848,
+                                         "/health", "", "application/json");
+  CHECK(resp.status == 204);
+}
+
 // The maintenance status endpoint is the one path the reverse proxy never
 // gates, so a client can always discover the state. The backend itself is not
 // gated (nginx serves the 503), hence it reports false.
@@ -233,6 +261,13 @@ TEST_CASE("Maintenance gate answers 503 and reports the state") {
   CHECK(during.status == 200);
   CHECK(during.json_body.is_boolean());
   CHECK(during.json_body.get<bool>() == true);
+
+  // The health probe is exempt as well: monitoring must not read an announced
+  // window as an outage.
+  auto health = test_helpers::http_request("GET", "127.0.0.1", 8848, "/health",
+                                           "", "application/json");
+  CHECK(health.status == 200);
+  CHECK(health.json_body["status"].get<std::string>() == "ok");
 
   // Always leave the window closed again: the suite is order-dependent.
   global_fixture.set_maintenance(false);

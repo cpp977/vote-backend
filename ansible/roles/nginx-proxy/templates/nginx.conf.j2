@@ -6,9 +6,10 @@
 #
 # Maintenance mode:
 #   While the flag file {{ vote_backend_maintenance_flag_file }} exists, every
-#   request is answered with 503 except GET /maintenance/status and
-#   GET /maintenance/schedule, which always reach the backend so clients can
-#   discover the state. The flag is tested with `if (-f ...)`, which nginx
+#   request is answered with 503 except GET /maintenance/status,
+#   GET /maintenance/schedule and GET /health, which always reach the backend so
+#   clients can discover the state and monitoring keeps seeing a healthy
+#   deployment. The flag is tested with `if (-f ...)`, which nginx
 #   evaluates per request, so toggling maintenance needs neither a reload nor
 #   a restart - only the creation or removal of that file (see
 #   roles/maintenance-toggle). `return` is one of the two directives
@@ -65,8 +66,11 @@ server {
     # Maintenance status endpoint: never gated, so a client can always poll it.
     # The schedule endpoint is exempt for the same reason: the announcement of
     # an upcoming window must stay readable while the deployment answers 503.
+    # /health is exempt too: it is what monitoring probes, and a probe that
+    # failed throughout an announced window would report an outage for a
+    # deployment that is working as intended.
     # Still rate limited and read-only.
-    location ~ ^/maintenance/(status|schedule)$ {
+    location ~ ^/(health|maintenance/(status|schedule))$ {
         limit_except GET { deny all; }   # GET (and HEAD) only
         limit_req  zone=perip burst=20 nodelay;
         limit_conn perip_conn 20;

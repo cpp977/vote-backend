@@ -46,6 +46,10 @@ class UserController : public drogon::HttpController<UserController> {
   // Unrestricted endpoint to get the backend version
   ADD_METHOD_TO(UserController::get_version, "/version", drogon::Get,
                 drogon::Options);
+  // Unrestricted endpoint monitoring probes: reports 200 only while the
+  // database answers, 503 otherwise.
+  ADD_METHOD_TO(UserController::get_health, "/health", drogon::Get,
+                drogon::Options);
   METHOD_LIST_END
 
   void list_users(const HttpRequestPtr& req,
@@ -74,4 +78,7 @@ class UserController : public drogon::HttpController<UserController> {
 
   void get_version(const HttpRequestPtr& req,
                    std::function<void(const HttpResponsePtr&)>&& cb);
+
+  void get_health(const HttpRequestPtr& req,
+                  std::function<void(const HttpResponsePtr&)>&& cb);
 };
