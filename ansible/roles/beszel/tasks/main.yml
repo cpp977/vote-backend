@@ -30,6 +30,7 @@
       - vote_backend_beszel_agent_port is defined
       - vote_backend_uid is defined
       - vote_backend_container_user is defined
+      - vote_backend_beszel_ntfy_url is defined
     fail_msg: >-
       beszel role requires the vote_backend_beszel_* variables to be set in
       the inventory (group_vars/host_vars)
@@ -524,6 +525,100 @@
   register: beszel_hub_first_user
   no_log: true
   when: beszel_hub_users.json.totalItems | default(0) | int == 0
+  tags: [monitoring, beszel]
+
+# --- Notifications ---------------------------------------------------------
+# Beszel sends notifications to Shoutrrr URLs (beszel.dev/guide/notifications),
+# kept in the `webhooks` list of the user's settings. The ntfy URL carries the
+# topic, which is the only credential it has, so it comes from the vault
+# (vault_beszel_ntfy_topic) and is never written to the repository. The record
+# is per user and does not exist until the UI saves settings once, so it is
+# created here when missing. `settings` is a single JSON column - a PATCH
+# replaces it wholesale - hence the read-modify-write.
+
+- name: Set fact for the user that owns the notifications
+  ansible.builtin.set_fact:
+    beszel_notification_user_id: >-
+      {{ beszel_hub_users.json['items'][0].id
+         | default(beszel_hub_first_user.json.id | default('')) }}
+  tags: [monitoring, beszel]
+
+- name: Read the user settings
+  ansible.builtin.uri:
+    url: "http://{{ vote_backend_beszel_hub_address }}/api/collections/user_settings/records?perPage=100"
+    method: GET
+    status_code: [200]
+    timeout: 30
+    headers:
+      Authorization: "{{ beszel_hub_auth.json.token }}"
+  register: beszel_user_settings
+  no_log: true
+  tags: [monitoring, beszel]
+
+# Selected from the listing rather than with a `filter=` query: the relation
+# filter has to quote the id exactly right, and a mismatch is silent - it
+# returns an empty list, which then turns the create below into a
+# `validation_not_unique` 400 on the unique index on `user`.
+# `['items']`, not `.items`: Jinja resolves the attribute first, and a dict's
+# `items` method wins over the key of the same name.
+- name: Set fact for the existing settings record
+  ansible.builtin.set_fact:
+    beszel_user_settings_record: >-
+      {{ beszel_user_settings.json['items']
+         | selectattr('user', 'equalto', beszel_notification_user_id)
+         | list | first | default({}) }}
+
+# Attribute access on an undefined value raises, so the blob is unwrapped once
+# here instead of inside the merge below.
+- name: Set fact for the settings blob
+  ansible.builtin.set_fact:
+    beszel_existing_settings: "{{ beszel_user_settings_record.settings | default({}) }}"
+
+# `unique` keeps a re-run from appending the same URL twice; the rest of the
+# blob is carried over untouched so the UI's own settings survive.
+- name: Set fact for the settings with the ntfy channel
+  ansible.builtin.set_fact:
+    beszel_user_settings_new: >-
+      {{ beszel_existing_settings
+         | combine({'webhooks':
+              ((beszel_existing_settings.webhooks | default([]))
+               + [vote_backend_beszel_ntfy_url]) | unique}) }}
+  tags: [monitoring, beszel]
+
+- name: Create the settings record with the ntfy channel
+  ansible.builtin.uri:
+    url: "http://{{ vote_backend_beszel_hub_address }}/api/collections/user_settings/records"
+    method: POST
+    body_format: json
+    # to_json, not a bare "{{ ... }}": the uri module sends a string body
+    # verbatim as pre-formatted JSON, so a plain template would put the Python
+    # repr of the dict (single quotes) into the request and the `settings` JSON
+    # column would reject it with a 400.
+    body: "{{ {'user': beszel_notification_user_id, 'settings': beszel_user_settings_new} | to_json }}"
+    status_code: [200, 201]
+    timeout: 30
+    headers:
+      Authorization: "{{ beszel_hub_auth.json.token }}"
+  no_log: true
+  when: beszel_user_settings_record.id | default('') == ''
+  tags: [monitoring, beszel]
+
+- name: Add the ntfy channel to the existing settings
+  ansible.builtin.uri:
+    url: "http://{{ vote_backend_beszel_hub_address }}/api/collections/user_settings/records/{{ beszel_user_settings_record.id }}"
+    method: PATCH
+    body_format: json
+    body: "{{ {'settings': beszel_user_settings_new} | to_json }}"
+    status_code: [200, 204]
+    timeout: 30
+    headers:
+      Authorization: "{{ beszel_hub_auth.json.token }}"
+  no_log: true
+  when:
+    - beszel_user_settings_record.id | default('') != ''
+    - >-
+      vote_backend_beszel_ntfy_url not in
+      (beszel_existing_settings.webhooks | default([]))
   tags: [monitoring, beszel]
 
 # The hub reads config.yml on every start and deletes systems that are not in

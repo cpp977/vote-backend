@@ -261,6 +261,14 @@ vote_backend_beszel_tailscale_serve_enabled: true
 # 8091.
 vote_backend_beszel_tailscale_https_port: 8091
 
+# Notifications go out through the public ntfy relay (ntfy.sh) as a Shoutrrr
+# URL - see beszel.dev/guide/notifications/ntfy. No account is involved: the
+# topic name IS the credential, anyone who knows it can read and spoof the
+# alerts, so it is vaulted (vault_beszel_ntfy_topic) and never committed. The
+# role appends the URL to the first user's `webhooks` list; alerts themselves
+# are still enabled per system in the hub UI.
+vote_backend_beszel_ntfy_url: "ntfy://ntfy.sh/{{ vault_beszel_ntfy_topic }}"
+
 # --- Service boot configuration ------------------------------------------
 # When true, quadlet services will be started automatically at boot.
 # For local development environments, set to false to prevent them from

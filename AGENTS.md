@@ -212,6 +212,13 @@ idempotent. Set `vote_backend_beszel_agent_token` / `vote_backend_beszel_hub_adm
 from the vault) to supply your own. Back up `~/.local/share/beszel` (history, alert rules) and
 `~/.config/beszel` (secrets) together.
 
+Notifications go out through the public **ntfy** relay as a Shoutrrr URL built from
+`vault_beszel_ntfy_topic` (`vote_backend_beszel_ntfy_url`); the role appends it to the first user's
+`webhooks` list in `user_settings`, creating that record if the UI never has. The topic name is the
+only credential - there is no account - so it is vaulted and backed up with the secrets; the
+`no_log` on those tasks is what keeps it out of the run output. Which alerts fire is *not* managed
+here: rules are enabled per system in the hub UI.
+
 What it does and does not see:
 
 - Containers: yes, through the rootless podman socket (`DOCKER_HOST=unix://%t/podman/podman.sock`),
