@@ -39,6 +39,17 @@ Secret=vote_db_postgres_password,target=postgres-password
 Volume=%h/.local/share/vote-backend/postgres/18:/var/lib/postgresql/data/18:Z
 {% endif %}
 Network=vote.network
+# The same check the ExecStartPost below runs, but from inside the container
+# and continuously - that one only proves readiness once, at start. Without -h
+# this goes through the unix socket in /var/run/postgresql, so it does not
+# depend on listen_addresses. The start period covers a first boot that still
+# has to run initdb: three 10s intervals would report a working cluster as
+# unhealthy while it is being created.
+HealthCmd=pg_isready -U postgres -d {{ vote_backend_db_name }}
+HealthInterval=10s
+HealthTimeout=5s
+HealthRetries=5
+HealthStartPeriod=60s
 
 [Service]
 Restart=on-failure

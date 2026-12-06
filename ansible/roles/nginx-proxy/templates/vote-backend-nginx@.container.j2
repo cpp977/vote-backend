@@ -24,6 +24,18 @@ Volume=%h/.config/vote-backend/tls:/etc/nginx/tls:Z,ro
 # Maintenance flag directory (read-only): the presence of the flag file makes
 # nginx answer 503 for everything but /maintenance/status.
 Volume={{ vote_backend_maintenance_dir }}:/etc/vote/maintenance:Z,ro
+# A structural check, not an end-to-end one: the image is stock (and kept that
+# way by AutoUpdate=registry), so it has no HTTP client, and a probe through
+# TLS would need SNI vote-backend.local because the default_server on 443
+# rejects handshakes for any other name. `nginx -t` catches a broken render or
+# a bad mount, the kill -0 proves a master process is alive. Whether the
+# backend answers is already covered by the health of vote-backend@%i, which
+# this unit requires. No quotes around the $(...): the pid file holds a single
+# token, and it keeps the generated unit simple.
+HealthCmd=nginx -t && kill -0 $(cat /var/run/nginx.pid)
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
 
 [Service]
 Restart=on-failure
