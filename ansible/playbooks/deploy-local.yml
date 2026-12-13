@@ -17,6 +17,8 @@
 #      golang-migrate (an existing database is upgraded in place, never rebuilt)
 #   7. Deploys Beszel (hub + agent) as native systemd user services and exposes
 #      the hub over the tailnet on port 8091 (see roles/beszel)
+#   8. Deploys the healthchecks.io heartbeat (probes /health every 5 minutes,
+#      pings out) and the ntfy OnFailure handler (see roles/healthchecks)
 #
 # The demo/fixture data from seed/ is deliberately NOT loaded here: a
 # persistent deployment starts with an empty database and no users. Create the
@@ -48,3 +50,5 @@
     - role: db-migrate
     - role: beszel
       when: vote_backend_beszel_enabled | bool
+    - role: healthchecks
+      when: vote_backend_healthchecks_enabled | bool

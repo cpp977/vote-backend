@@ -21,6 +21,8 @@
 #      "Database migrations")
 #   8. Deploys Beszel (hub + agent) as native systemd user services and exposes
 #      the hub over the tailnet (see roles/beszel)
+#   9. Deploys the healthchecks.io heartbeat (probes /health every 5 minutes,
+#      pings out) and the ntfy OnFailure handler (see roles/healthchecks)
 #
 # The nginx reverse proxy terminates TLS for {{ vote_backend_acme_domain }} and
 # proxies to vote-backend. Point the public DNS name {{ vote_backend_acme_domain }}
@@ -74,3 +76,5 @@
     - role: db-migrate
     - role: beszel
       when: vote_backend_beszel_enabled | bool
+    - role: healthchecks
+      when: vote_backend_healthchecks_enabled | bool

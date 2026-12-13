@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Managed by Ansible — roles/healthchecks
+# Do not edit by hand; changes will be overwritten on next deploy.
+#
+# Generic OnFailure handler: publish an ntfy message that the unit named
+# in $1 (the template instance, e.g. "db-maintenance") has failed.
+# Publishes directly to ntfy.sh so the alert does not depend on
+# healthchecks.io answering; healthchecks.io still gets its own /fail
+# ping from the failing script.
+#
+# Throttled per unit: at most one push per FAILURE_NOTIFY_COOLDOWN_SECONDS
+# (state file under ~/.local/share/vote-backend/failure-notifications/).
+# Without it a down backend would push on every heartbeat tick.
+set -uo pipefail
+
+ENV_FILE="{{ '/home/' + vote_backend_container_user + '/.config/vote-backend/healthchecks.env' }}"
+# shellcheck disable=SC1090
+source "$ENV_FILE"
+
+UNIT="${1:-unknown}"
+STATE_DIR="{{ '/home/' + vote_backend_container_user + '/.local/share/vote-backend/failure-notifications' }}"
+STATE_FILE="${STATE_DIR}/${UNIT}.last"
+COOLDOWN="${FAILURE_NOTIFY_COOLDOWN_SECONDS:-3600}"
+
+mkdir -p "$STATE_DIR"
+
+now=$(date +%s)
+if [ -f "$STATE_FILE" ]; then
+    last=$(cat "$STATE_FILE" 2>/dev/null || echo 0)
+    case "$last" in
+        ''|*[!0-9]*) last=0 ;;
+    esac
+    if [ $((now - last)) -lt "$COOLDOWN" ]; then
+        echo "[$(date -Is)] suppressed: ${UNIT} already notified $((now - last))s ago (cooldown ${COOLDOWN}s)"
+        exit 0
+    fi
+fi
+
+if [ -z "${NTFY_PUBLISH_URL:-}" ]; then
+    echo "[$(date -Is)] WARNING: NTFY_PUBLISH_URL is empty, cannot notify about ${UNIT}" >&2
+    exit 0
+fi
+
+MESSAGE="vote-backend: ${UNIT}.service failed on $(hostname) at $(date -Is).
+Details: journalctl --user -u ${UNIT}.service"
+
+if curl -fsS -m 10 --retry 3 -o /dev/null \
+        -H "Title: vote-backend: ${UNIT} failed" \
+        -H "Priority: high" \
+        -H "Tags: warning" \
+        -d "$MESSAGE" "$NTFY_PUBLISH_URL"; then
+    echo "[$(date -Is)] notified via ntfy: ${UNIT}"
+    # Only a delivered message starts the cooldown; if ntfy was
+    # unreachable the next failure event retries immediately.
+    echo "$now" > "$STATE_FILE"
+else
+    echo "[$(date -Is)] FAILED: ntfy push for ${UNIT} failed" >&2
+    exit 1
+fi

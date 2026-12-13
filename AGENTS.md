@@ -6,6 +6,7 @@ This is a c++ RESTful backend which uses the drogon c++ library.
 It uses a postgresql database as storage.
 Both the backend and the database are running in rootless podman containers using quadlets and systemd for orchestraction.
 Monitoring (Beszel hub + agent) runs natively as systemd user services next to them, see [Monitoring](#monitoring-beszel).
+Outbound heartbeat monitoring via healthchecks.io (roles/healthchecks) extends it with the dead man's switch that also fires when the host itself is down, see [Monitoring](#monitoring-beszel) as well.
 
 For the **integration tests** there is also a container-free path that runs PostgreSQL and the backend natively, see [Run integration tests without containers](#run-integration-tests-without-containers). Use it whenever rootless podman is unavailable, for example inside a hardened agent sandbox where every mount is `nosuid` and `/run` is read-only: there `newuidmap` cannot gain `CAP_SETUID`, and the quadlet units have no user session to attach to.
 
@@ -42,6 +43,8 @@ an **nginx reverse proxy** that terminates TLS, so the backend is reachable over
   forward from 443 → 8443 is not configured yet.)
 - **Beszel** (metrics, history, alerts) is deployed as native systemd *user* services and
   exposed on the tailnet on port **8091** - see [Monitoring](#monitoring-beszel).
+- **healthchecks.io heartbeat** (roles/healthchecks) probes `/health` every five minutes and
+  pings out; a missed ping alerts even when this host is unreachable - same section.
 
 Steps:
 1. Builds the `Containerfile` image
@@ -230,6 +233,66 @@ What it does and does not see:
   the user units the quadlets live in are not listed there - container status is what covers them.
 - Linger must be enabled (`loginctl enable-linger <user>`), otherwise the user services die at
   logout; the role does it.
+
+### Outbound heartbeat: healthchecks.io + ntfy OnFailure (`roles/healthchecks`)
+
+Beszel runs *on* this host, so it cannot report the host itself being down. [healthchecks.io](https://healthchecks.io/docs/http_api/)
+is a dead man's switch: the host pings out (`GET https://hc-ping.com/<uuid>`, `.../start`,
+`.../fail`, `.../<exit-status>`), stays silent the rest of the time, and healthchecks.io
+alerts on its own channels when `period + grace` passes without a ping. Two checks, created
+**manually** in the web UI (like Beszel alert rules; the Management API is not used yet):
+
+| Check | Schedule in healthchecks.io | Suite pings it |
+| --- | --- | --- |
+| `vote-backend heartbeat` | Simple: period **5 min**, grace **10 min** | `vote-backend-healthcheck.{timer,service}` every 5 min |
+| `vote-backend db-maintenance` | OnCalendar `*-*-* 00:00:00`, tz = host tz, grace **1 h** | `db-maintenance.service` daily (~00:00) |
+
+The timers are systemd **user** units, deployed by `roles/healthchecks` (tags
+`[monitoring, healthchecks]`, part of `deploy-local.yml`/`deploy.yml`, skipped when
+`vote_backend_healthchecks_enabled: false`; the integration-test playbook turns it off like
+Beszel - an ephemeral stack pinging the real checks would mask a real outage):
+
+- **Heartbeat** (`vote-backend-healthcheck.sh`): probes `https://<server_name>:8443/health`
+  end-to-end through nginx on loopback (`curl --cacert <tls_dir>/fullchain.pem --resolve
+  <server_name>:8443:127.0.0.1`). Loopback + `--resolve` keeps it independent of `/etc/hosts`
+  and public DNS, SNI/hostname stay intact so the deployed certificate verifies (self-signed
+  in dev, Let's Encrypt in prod), and the probe catches backend, database *and* nginx - the
+  backend port is not published on the host in persistent deployments, and a probe bypassing
+  nginx would miss a dead reverse proxy. `/health` is maintenance-gate-exempt, so an announced
+  window is not an outage. Success pings the bare URL; a failed probe pings `<url>/fail` and
+  exits 1. `Persistent=true` fires a missed tick right after boot.
+- **Maintenance**: `db-maintenance.sh` pings `<url>/start`, runs its three tasks independently
+  as before, then pings the bare URL - or `<url>/<failed-count>` and **exits 1** when any task
+  failed. Before this, the script always exited 0, so no failure hook could ever fire. If
+  `vote_backend_db_maintenance_schedule` changes, update the check's OnCalendar expression
+  (kept in `vote_backend_healthchecks_db_maintenance_schedule`) to match.
+- **Direct ntfy push on failure**: both services carry
+  `OnFailure=notify-failure@<unit>.service`; the template instance is the failed unit, and
+  `notify-failure.sh` publishes to `https://ntfy.sh/<topic>` (same vaulted topic as Beszel,
+  `vote_backend_ntfy_publish_url`) with the `journalctl` command to inspect. It is throttled
+  per unit (`vote_backend_failure_notify_cooldown_seconds`, default 1 h, state under
+  `~/.local/share/vote-backend/failure-notifications/`) so a down backend pushes once an hour,
+  not every heartbeat tick - the healthchecks.io `/fail` ping still alerts immediately, so
+  the cooldown only throttles ntfy. The handler unit itself has no `OnFailure=` (no loops).
+
+Ping URLs are secrets (whoever holds one can spoof "up"), so they are **vault variables**,
+never committed, and land only in mode-0600 env files (`no_log` tasks, like the Beszel topic):
+
+```sh
+ansible-vault edit ansible/inventory/group_vars/prod/vault.yml
+# vault_healthchecks_backend_ping_url:        "https://hc-ping.com/<uuid>"
+# vault_healthchecks_db_maintenance_ping_url: "https://hc-ping.com/<uuid>"
+```
+
+Each environment needs its **own pair of checks** - a dev heartbeat must never satisfy the prod
+check. Until a pair exists for an inventory group, set `vote_backend_healthchecks_enabled:
+false` in that group's `vars.yml`; with it enabled, both roles assert the two URLs and fail
+naming the missing variable. Pings use `curl -fsS -m 10 --retry 5 -o /dev/null` and check the
+body is `OK` (healthchecks.io also answers unknown UUIDs with 200, so a wrong/rotated URL
+surfaces as a journal warning plus the check going down on silence). Failure coverage:
+backend/DB/nginx down → probe fails → `/fail` + ntfy + Beszel; host down → silence →
+healthchecks.io after grace; one maintenance task fails → `/<count>` + ntfy, other tasks
+still ran.
 
 ## Health endpoint
 

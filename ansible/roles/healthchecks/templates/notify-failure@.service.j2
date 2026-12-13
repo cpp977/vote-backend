@@ -1,0 +1,6 @@
+[Unit]
+Description=ntfy failure notification for %i (managed by Ansible)
+
+[Service]
+Type=oneshot
+ExecStart={{ '/home/' + vote_backend_container_user + '/.local/bin/notify-failure.sh' }} %i

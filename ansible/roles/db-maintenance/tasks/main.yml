@@ -19,6 +19,24 @@
       the inventory (group_vars/host_vars)
   tags: [maintenance, db, always]
 
+# The OnFailure ntfy hook (notify-failure@, deployed by roles/healthchecks)
+# and the healthchecks.io ping need the check's ping URL from the vault.
+# Assert it here as well as in roles/healthchecks: this role also runs in
+# the integration-test deployment, where healthchecks is disabled and the
+# unit is deployed without the hook.
+- name: Assert healthchecks ping URL when healthchecks monitoring is enabled
+  ansible.builtin.assert:
+    that:
+      - vote_backend_healthchecks_db_maintenance_ping_url is defined
+      - vote_backend_healthchecks_db_maintenance_ping_url | length > 0
+    fail_msg: >-
+      vote_backend_healthchecks_enabled is true but
+      vault_healthchecks_db_maintenance_ping_url is not set. Create the
+      "vote-backend db-maintenance" check in the healthchecks.io UI and
+      vault its ping URL, or set vote_backend_healthchecks_enabled: false.
+  when: vote_backend_healthchecks_enabled | default(false) | bool
+  tags: [maintenance, db, monitoring, healthchecks]
+
 - name: Look up numeric UID for the container user
   ansible.builtin.command: id -u {{ vote_backend_container_user }}
   register: db_maintenance_uid_lookup
