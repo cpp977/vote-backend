@@ -2,12 +2,20 @@
 # Managed by Ansible — roles/db-maintenance
 # Do not edit by hand; changes will be overwritten on next deploy.
 #
-# Independent maintenance tasks: one task's failure does not block the others.
+# Independent maintenance tasks: one task's failure does not block the
+# others, but it is counted - the script exits 1 if any task failed, so
+# the systemd unit enters the failed state and its OnFailure ntfy push
+# (and the healthchecks.io check) see the failure. The outcome is also
+# pinged to healthchecks.io: /start up front, then the bare URL on full
+# success or /<failed-count> otherwise. Pings are best effort; a failed
+# ping never masks the job's own result.
 set -uo pipefail
 
 ENV_FILE="{{ '/home/' + vote_backend_container_user + '/.config/vote-backend/db-maintenance.env' }}"
 # shellcheck disable=SC1090
 source "$ENV_FILE"
+
+FAILED=0
 
 PSQL() {
     podman exec -i "$DB_MAINTENANCE_CONTAINER" \
@@ -22,9 +30,35 @@ run_task() {
         echo "[$(date -Is)] ok: $name"
     else
         echo "[$(date -Is)] FAILED: $name" >&2
-        # deliberately no exit — other tasks should still run
+        # deliberately no exit — other tasks should still run; the
+        # failure is aggregated and reported at the end of the run
+        FAILED=$((FAILED + 1))
     fi
 }
+
+# Ping healthchecks.io. $1 is "" (success), "/start" or "/<exit-status>".
+# A non-"OK" body only warns: healthchecks.io answers unknown UUIDs with
+# 200 too, so the body is the only hint of a wrong/rotated URL, and the
+# resulting silence makes the check go down and alert on its own.
+ping_hc() {
+    local suffix="$1" response
+
+    if [ -z "${HC_DB_MAINTENANCE_PING_URL:-}" ]; then
+        return 0
+    fi
+
+    if ! response=$(curl -fsS -m 10 --retry 5 "${HC_DB_MAINTENANCE_PING_URL%/}${suffix}" 2>&1); then
+        echo "[$(date -Is)] WARNING: healthchecks.io ping${suffix} request failed: $response" >&2
+        return 0
+    fi
+
+    if [ "$response" != "OK" ]; then
+        echo "[$(date -Is)] WARNING: healthchecks.io ping${suffix} answered '$response' instead of OK (check the ping URL)" >&2
+    fi
+    return 0
+}
+
+ping_hc "/start"
 
 run_task "cleanup_rejected_questions" \
     "DELETE FROM questions WHERE submission_status = 'rejected' AND reviewed_at < now() - interval '${DB_MAINTENANCE_RETENTION_DAYS} days';"
@@ -46,4 +80,11 @@ run_task "cleanup_maintenance_windows" \
 # concern, not a privacy requirement — see privacy_implementation_tasks.md
 # Section 8 for context before adding it here.
 
+if [ "$FAILED" -gt 0 ]; then
+    echo "[$(date -Is)] maintenance run complete with $FAILED failed task(s)" >&2
+    ping_hc "/$FAILED"
+    exit 1
+fi
+
 echo "[$(date -Is)] maintenance run complete"
+ping_hc ""

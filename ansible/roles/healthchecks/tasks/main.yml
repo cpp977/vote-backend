@@ -1,0 +1,161 @@
+---
+# roles/healthchecks/tasks/main.yml
+#
+# Deploys the outbound monitoring pair:
+#   vote-backend-healthcheck.{timer,service} - every 5 min, probe
+#     https://<server_name>:8443/health via nginx on loopback and ping
+#     healthchecks.io (success, or /fail + exit 1 on a failed probe)
+#   notify-failure@.service                  - generic OnFailure handler
+#     that pushes an ntfy message (throttled per unit), referenced by
+#     vote-backend-healthcheck.service and db-maintenance.service
+#
+# The healthchecks.io checks themselves are created manually in the web
+# UI (like Beszel alert rules); their ping URLs come from the vault and
+# land only in the 0600 env files. See group_vars/all.yml.
+#
+# Only restarted/reloaded when something actually changed, via `when`.
+
+- name: Assert required variables are defined
+  ansible.builtin.assert:
+    that:
+      - vote_backend_healthchecks_backend_ping_url is defined
+      - vote_backend_healthchecks_backend_ping_url | length > 0
+      - vote_backend_healthchecks_db_maintenance_ping_url is defined
+      - vote_backend_healthchecks_db_maintenance_ping_url | length > 0
+      - vote_backend_ntfy_publish_url is defined
+      - vote_backend_ntfy_publish_url | length > 0
+      - vote_backend_healthcheck_schedule is defined
+      - vote_backend_nginx_server_name is defined
+    fail_msg: >-
+      healthchecks role requires the healthchecks.io ping URLs and the
+      ntfy publish URL to be set from the vault
+      (vault_healthchecks_backend_ping_url,
+      vault_healthchecks_db_maintenance_ping_url,
+      vault_beszel_ntfy_topic via vote_backend_ntfy_publish_url). Create
+      the two checks in the healthchecks.io UI and vault their ping URLs,
+      or set vote_backend_healthchecks_enabled: false.
+  tags: [monitoring, healthchecks]
+
+- name: Look up numeric UID for the container user
+  ansible.builtin.command: id -u {{ vote_backend_container_user }}
+  register: healthchecks_uid_lookup
+  changed_when: false
+  tags: [monitoring, healthchecks]
+
+- name: Set fact for XDG_RUNTIME_DIR used by user-scope systemd calls
+  ansible.builtin.set_fact:
+    healthchecks_xdg_runtime_dir: "/run/user/{{ healthchecks_uid_lookup.stdout }}"
+  tags: [monitoring, healthchecks]
+
+- name: Check current linger status for container user
+  ansible.builtin.command: loginctl show-user {{ vote_backend_container_user }} --property=Linger
+  register: healthchecks_linger_status
+  changed_when: false
+  failed_when: false
+  tags: [monitoring, healthchecks]
+
+- name: Enable lingering for container user (required for user-scope systemd timers to persist)
+  ansible.builtin.command: loginctl enable-linger {{ vote_backend_container_user }}
+  changed_when: true
+  when: "'Linger=yes' not in healthchecks_linger_status.stdout"
+  tags: [monitoring, healthchecks]
+
+- name: Ensure user systemd directory exists
+  ansible.builtin.file:
+    path: "/home/{{ vote_backend_container_user }}/.config/systemd/user"
+    state: directory
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0755"
+  tags: [monitoring, healthchecks]
+
+- name: Ensure local bin directory exists
+  ansible.builtin.file:
+    path: "/home/{{ vote_backend_container_user }}/.local/bin"
+    state: directory
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0755"
+  tags: [monitoring, healthchecks]
+
+- name: Ensure vote-backend config directory exists
+  ansible.builtin.file:
+    path: "/home/{{ vote_backend_container_user }}/.config/vote-backend"
+    state: directory
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0755"
+  tags: [monitoring, healthchecks]
+
+- name: Deploy healthchecks env file (ping URL and ntfy publish URL)
+  ansible.builtin.template:
+    src: healthchecks.env.j2
+    dest: "/home/{{ vote_backend_container_user }}/.config/vote-backend/healthchecks.env"
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0600"
+  register: healthchecks_env_deploy
+  no_log: true  # avoid leaking the ping URL / ntfy topic into playbook output/logs
+  tags: [monitoring, healthchecks]
+
+- name: Deploy heartbeat probe script
+  ansible.builtin.template:
+    src: vote-backend-healthcheck.sh.j2
+    dest: "/home/{{ vote_backend_container_user }}/.local/bin/vote-backend-healthcheck.sh"
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0755"
+  register: healthchecks_script_deploy
+  tags: [monitoring, healthchecks]
+
+- name: Deploy failure notification script
+  ansible.builtin.template:
+    src: notify-failure.sh.j2
+    dest: "/home/{{ vote_backend_container_user }}/.local/bin/notify-failure.sh"
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0755"
+  register: healthchecks_notify_script_deploy
+  tags: [monitoring, healthchecks]
+
+- name: Deploy systemd user units
+  ansible.builtin.template:
+    src: "{{ item }}"
+    dest: "/home/{{ vote_backend_container_user }}/.config/systemd/user/{{ item | regex_replace('\\.j2$', '') }}"
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0644"
+  loop:
+    - vote-backend-healthcheck.service.j2
+    - vote-backend-healthcheck.timer.j2
+    - notify-failure@.service.j2
+  register: healthchecks_units_deploy
+  tags: [monitoring, healthchecks]
+
+- name: Reload systemd user daemon if any unit file changed
+  ansible.builtin.systemd:
+    daemon_reload: true
+    scope: user
+  become: true
+  become_user: "{{ vote_backend_container_user }}"
+  environment:
+    XDG_RUNTIME_DIR: "{{ healthchecks_xdg_runtime_dir }}"
+  when: healthchecks_units_deploy.changed
+  tags: [monitoring, healthchecks]
+
+- name: Enable and start the heartbeat timer
+  ansible.builtin.systemd:
+    name: vote-backend-healthcheck.timer
+    scope: user
+    enabled: true
+    state: started
+  become: true
+  become_user: "{{ vote_backend_container_user }}"
+  environment:
+    XDG_RUNTIME_DIR: "{{ healthchecks_xdg_runtime_dir }}"
+  tags: [monitoring, healthchecks]
+
+- name: Restart heartbeat timer if script or credentials changed
+  ansible.builtin.systemd:
+    name: vote-backend-healthcheck.timer
+    scope: user
+    state: restarted
+  become: true
+  become_user: "{{ vote_backend_container_user }}"
+  environment:
+    XDG_RUNTIME_DIR: "{{ healthchecks_xdg_runtime_dir }}"
+  when: healthchecks_script_deploy.changed or healthchecks_env_deploy.changed or healthchecks_notify_script_deploy.changed
+  tags: [monitoring, healthchecks]

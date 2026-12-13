@@ -269,6 +269,61 @@ vote_backend_beszel_tailscale_https_port: 8091
 # are still enabled per system in the hub UI.
 vote_backend_beszel_ntfy_url: "ntfy://ntfy.sh/{{ vault_beszel_ntfy_topic }}"
 
+# --- Monitoring: healthchecks.io (roles/healthchecks) ---------------------
+# External dead man's switch: the host pings out to healthchecks.io on a
+# schedule and stays silent; a missed ping past period+grace alerts on the
+# check's channels. This is the only path that still alerts when the host
+# itself is down (power loss, dead network) - Beszel and the OnFailure ntfy
+# pushes run on the same host and cannot.
+#
+# Two checks are expected, created manually in the healthchecks.io UI (the
+# same manual step Beszel alert rules need); v1 does not use the Management
+# API. Their ping URLs are secrets - anyone holding one can spoof "up" - so
+# they live in the vault, never committed, and only in 0600 env files:
+#
+#   vault_healthchecks_backend_ping_url       "vote-backend heartbeat"
+#     Simple schedule, period 5 min, grace 10 min. Pinged by
+#     vote-backend-healthcheck every 5 minutes after a successful
+#     end-to-end probe of https://<server_name>:8443/health via nginx on
+#     loopback. A failed probe pings <url>/fail and exits 1.
+#   vault_healthchecks_db_maintenance_ping_url  "vote-backend db-maintenance"
+#     OnCalendar schedule *-*-* 00:00:00 (the db-maintenance timer's
+#     `daily`), grace 1 h, timezone = host timezone. Pinged at the end of
+#     db-maintenance.sh; any failed SQL task makes the script exit 1 and
+#     ping <url>/<failed-count> instead.
+#
+# Each environment needs its OWN pair of checks: a dev heartbeat must never
+# satisfy the prod check and mask a prod outage. Until a pair exists for an
+# inventory group, set vote_backend_healthchecks_enabled: false there
+# (deploy-local-test.yml does, as it does for Beszel) - the role asserts the
+# two URLs when enabled and fails with the missing variable named.
+#
+# Set to false to skip the role entirely; the db-maintenance role then
+# deploys without an OnFailure hook or ping URL env, but the script still
+# exits non-zero on a failed task.
+vote_backend_healthchecks_enabled: true
+vote_backend_healthchecks_backend_ping_url: "{{ vault_healthchecks_backend_ping_url }}"
+vote_backend_healthchecks_db_maintenance_ping_url: "{{ vault_healthchecks_db_maintenance_ping_url }}"
+# systemd calendar for the heartbeat probe. Keep the healthchecks.io check's
+# period in step with this (5 min here, 10 min grace there).
+vote_backend_healthcheck_schedule: "*:0/5"
+# OnCalendar expression for the db-maintenance check. Kept next to the
+# timer's own schedule so the check can be aligned by reading both; if
+# vote_backend_db_maintenance_schedule changes, update this to match.
+vote_backend_healthchecks_db_maintenance_schedule: "*-*-* 00:00:00"
+
+# Direct ntfy publishing for the systemd OnFailure handler (the publish API
+# counterpart of the Beszel Shoutrrr URL above). Reuses the same vaulted
+# topic, so one phone subscription receives Beszel and systemd alerts.
+# https://ntfy.sh/docs/publish/
+vote_backend_ntfy_publish_url: "https://ntfy.sh/{{ vault_beszel_ntfy_topic }}"
+
+# Minimum seconds between two ntfy pushes for the same failed unit. Without
+# it a down backend would push every heartbeat tick (12x/hour); the
+# healthchecks.io /fail ping still alerts immediately, so the cooldown only
+# throttles the ntfy channel.
+vote_backend_failure_notify_cooldown_seconds: 3600
+
 # --- Service boot configuration ------------------------------------------
 # When true, quadlet services will be started automatically at boot.
 # For local development environments, set to false to prevent them from

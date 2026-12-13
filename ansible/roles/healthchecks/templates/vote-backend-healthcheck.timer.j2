@@ -1,0 +1,10 @@
+[Unit]
+Description=Timer for the backend reachability heartbeat (managed by Ansible)
+
+[Timer]
+OnCalendar={{ vote_backend_healthcheck_schedule }}
+RandomizedDelaySec=20s
+Persistent=true
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,17 @@
+---
+galaxy_info:
+  description: >-
+    Deploys the healthchecks.io heartbeat for vote-backend: a systemd user
+    timer that probes GET /health end-to-end through nginx every five
+    minutes and pings healthchecks.io on success or failure, plus the
+    generic notify-failure@ template unit that pushes an ntfy message when
+    a monitored unit (the heartbeat, db-maintenance) fails.
+  author: vote-backend
+  license: MIT
+  min_ansible_version: "2.14"
+  platforms:
+    - name: Debian
+      versions:
+        - trixie
+
+dependencies: []

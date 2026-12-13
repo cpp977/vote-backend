@@ -33,8 +33,12 @@
     # source tree rather than a stale image left over from an earlier deploy.
     vote_backend_rebuild_image: true
     # No monitoring in the test deployment: it is torn down and recreated on
-    # every run, and a hub that restarts with it would only add noise.
+    # every run, and a hub that restarts with it would only add noise. The
+    # healthchecks.io heartbeat is off for the same reason (and because an
+    # ephemeral stack pinging the real checks would mask a real outage);
+    # db-maintenance then runs without the OnFailure hook or ping URL.
     vote_backend_beszel_enabled: false
+    vote_backend_healthchecks_enabled: false
 
   roles:
     - role: pre-steps

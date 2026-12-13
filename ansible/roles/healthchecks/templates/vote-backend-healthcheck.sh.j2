@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Managed by Ansible — roles/healthchecks
+# Do not edit by hand; changes will be overwritten on next deploy.
+#
+# Backend reachability heartbeat for healthchecks.io (dead man's switch):
+# probe GET /health end-to-end through nginx on loopback, then ping
+# healthchecks.io. Success keeps the check "up"; a failed probe pings
+# <url>/fail (immediate alert, no need to wait out the grace time) and
+# exits 1, which triggers the OnFailure ntfy push in the .service unit.
+#
+# The probe goes through nginx on purpose: the backend port is not
+# published on the host in persistent deployments, and a probe that
+# bypassed nginx would report healthy while the reverse proxy is down.
+# --resolve pins the name to loopback (no /etc/hosts dependency) while SNI
+# and hostname stay intact, so the deployed certificate in vote_backend_tls_dir
+# verifies for both the self-signed dev cert and Let's Encrypt.
+set -uo pipefail
+
+ENV_FILE="{{ '/home/' + vote_backend_container_user + '/.config/vote-backend/healthchecks.env' }}"
+# shellcheck disable=SC1090
+source "$ENV_FILE"
+
+PROBE_URL="https://{{ vote_backend_nginx_server_name }}:8443/health"
+CA_FILE="{{ vote_backend_tls_dir }}/fullchain.pem"
+
+# Ping healthchecks.io. $1 is "" (success), "/start" or "/fail".
+# A failed request (after retries) returns 1; a non-"OK" body only warns -
+# healthchecks.io answers unknown UUIDs with 200 too, so the body is the
+# only hint that the URL is wrong or rotated, and the resulting silence
+# makes the check go down and alert on its own.
+ping_hc() {
+    local suffix="$1" response
+
+    if [ -z "${HC_BACKEND_PING_URL:-}" ]; then
+        echo "[$(date -Is)] WARNING: HC_BACKEND_PING_URL is empty, skipping ping: $suffix" >&2
+        return 0
+    fi
+
+    if ! response=$(curl -fsS -m 10 --retry 5 "${HC_BACKEND_PING_URL%/}${suffix}" 2>&1); then
+        echo "[$(date -Is)] FAILED: healthchecks.io ping${suffix} request failed: $response" >&2
+        return 1
+    fi
+
+    if [ "$response" != "OK" ]; then
+        echo "[$(date -Is)] WARNING: healthchecks.io ping${suffix} answered '$response' instead of OK (check the ping URL)" >&2
+    fi
+    return 0
+}
+
+echo "[$(date -Is)] probing $PROBE_URL"
+if curl -fsS -m 10 --cacert "$CA_FILE" \
+        --resolve "{{ vote_backend_nginx_server_name }}:8443:127.0.0.1" \
+        -o /dev/null "$PROBE_URL"; then
+    echo "[$(date -Is)] ok: backend reachable"
+    # A broken ping path means healthchecks.io cannot see us: fail the
+    # unit so the OnFailure ntfy push fires.
+    if ! ping_hc ""; then
+        exit 1
+    fi
+    exit 0
+else
+    echo "[$(date -Is)] FAILED: backend probe failed" >&2
+    # Best effort: the unit is already failing, and if we are offline the
+    # ping fails too - healthchecks.io alerts on the silence either way.
+    ping_hc "/fail" || true
+    exit 1
+fi
