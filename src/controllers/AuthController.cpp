@@ -22,6 +22,7 @@
 #include <drogon/HttpTypes.h>
 #include <drogon/drogon.h>
 #include <drogon/orm/DbClient.h>
+#include <drogon/orm/Exception.h>
 #include <fmt/core.h>
 #include <fmt/format.h>
 #include <json/json.h>
@@ -894,8 +895,16 @@ void AuthController::update_me(
         } >> [cb](const drogon::orm::DrogonDbException& e) {
           std::string msg = e.base().what();
           // The only unique constraint that can be violated here is
-          // the one on email (username is never updated).
-          if (msg.find("duplicate") != std::string::npos ||
+          // the one on email (username is never updated). Key off the
+          // SQLSTATE (23505 = unique_violation) rather than the server
+          // message text: PostgreSQL localizes that message (e.g. German
+          // "doppelter Schlüsselwert verletzt Unique-Constraint ..."), so
+          // substring matching on "duplicate"/"unique" is locale-fragile
+          // and silently degrades the 409 into a 500.
+          const auto* sql_error =
+              dynamic_cast<const drogon::orm::SqlError*>(&e.base());
+          if ((sql_error != nullptr && sql_error->sqlState() == "23505") ||
+              msg.find("duplicate") != std::string::npos ||
               msg.find("unique") != std::string::npos) {
             send_error(cb, "email already in use", k409Conflict);
             return;
