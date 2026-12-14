@@ -246,13 +246,16 @@ alerts on its own channels when `period + grace` passes without a ping. Two chec
 | --- | --- | --- |
 | `vote-backend heartbeat` | Simple: period **5 min**, grace **10 min** | `vote-backend-healthcheck.{timer,service}` every 5 min |
 | `vote-backend db-maintenance` | OnCalendar `*-*-* 00:00:00`, tz = host tz, grace **1 h** | `db-maintenance.service` daily (~00:00) |
+| `vote-backend db-backup` | OnCalendar `*-*-* 02,14:00:00`, tz = host tz, grace **2 h** | `db-backup.service` every 12 h (see [Database backup](#database-backup-rolesdb-backup)) |
 
 The timers are systemd **user** units, deployed by `roles/healthchecks` (tags
 `[monitoring, healthchecks]`, part of `deploy-local.yml`/`deploy.yml`, skipped when
 `vote_backend_healthchecks_enabled: false`; the integration-test playbook turns it off like
 Beszel - an ephemeral stack pinging the real checks would mask a real outage):
 
-- **Heartbeat** (`vote-backend-healthcheck.sh`): probes `https://<server_name>:8443/health`
+- **Heartbeat** (is a dead man's switch: the host pings out (`GET https://hc-ping.com/<uuid>`, `.../start`,
+`.../fail`, `.../<exit-status>`), stays silent the rest of the time, and healthchecks.io
+alerts on its own channels when `period + grace` passes without a ping. Three checks, created
   end-to-end through nginx on loopback (`curl --cacert <tls_dir>/fullchain.pem --resolve
   <server_name>:8443:127.0.0.1`). Loopback + `--resolve` keeps it independent of `/etc/hosts`
   and public DNS, SNI/hostname stay intact so the deployed certificate verifies (self-signed
@@ -293,6 +296,70 @@ surfaces as a journal warning plus the check going down on silence). Failure cov
 backend/DB/nginx down → probe fails → `/fail` + ntfy + Beszel; host down → silence →
 healthchecks.io after grace; one maintenance task fails → `/<count>` + ntfy, other tasks
 still ran.
+
+## Database backup (`roles/db-backup`)
+
+`db-backup.{timer,service}` (tags `[backup, db]`, part of `deploy-local.yml`/`deploy.yml`
+when `vote_backend_db_backup_enabled` is true; the integration-test playbook disables it)
+takes a logical backup of the `vote` database every 12 h by default
+(`vote_backend_db_backup_schedule: "*-*-* 02,14:00:00"`, `Persistent=true`):
+
+- **Format**: one `pg_dump -Fc --no-owner --no-privileges` custom-format file, streamed out
+  of the `drogon-postgres` container (`podman exec`) as the dedicated `vote_backup` role
+  (member of `pg_read_all_data`; created by `roles/db-users`, password from
+  `vault_db_backup_password`). Online and consistent (pg_dump snapshot); no PostgreSQL client
+  is needed on the host.
+- **Keep-1 rotation (data protection)**: the dump goes to a temp file *in the target
+  directory* (0600), is verified with the container's `pg_restore --list` and fsynced, and
+  only then atomically renamed over the fixed name (`vote_backend_db_backup_filename`,
+  default `vote-backup.dump`) - the rename deletes the previous backup. A `flock` guards
+  against overlapping runs. Any failure before the rename (dump error, empty file, failed
+  verification, unmounted target) leaves the previous, known-good backup untouched, pings
+  the check `/1`, exits 1 (→ `OnFailure` ntfy push like the other units) and alerts by
+  silence after `period + grace`. A `<filename>.sha256` sidecar validates the live file
+  (`sha256sum -c` inside the target directory). Worst-case loss is 12 h of changes, and
+  the replaced backup is unrecoverable by design; `pg_restore --list` proves the archive
+  is structurally sound, not that a full restore works - drill a restore periodically.
+  Deleting is unlink, not secure erase (meaningless on flash) - confidentiality of a
+  removable stick comes from volume encryption (LUKS), not wiping.
+- **Target directory** (`vote_backend_db_backup_target_dir`): a host directory on
+  devel/stage (default `~/.local/share/vote-backend/backups`, mode 0700; it holds password
+  hashes, so treat it accordingly). On prod it will be a directory on an external USB drive:
+  set `vote_backend_db_backup_require_mount: true` and
+  `vote_backend_db_backup_mountpoint` there - then both the role and the script refuse a
+  target that is not an existing mountpoint (the role never creates the mountpoint
+  directory on the internal disk), so a missing stick fails loudly instead of silently
+  backing up to the wrong disk. **Prod is not provisioned yet**: `group_vars/prod/vars.yml`
+  disables the role until the USB mountpoint/encryption and the prod vault entries exist.
+- **Healthchecks**: the `vote-backend db-backup` check (OnCalendar
+  `*-*-* 02,14:00:00`, host tz, grace **2 h**, one per environment) is pinged `/start` up
+  front, bare on success, `/1` on failure; `vault_healthchecks_db_backup_ping_url` must be
+  vaulted per environment (0600 env file) or deploys with healthchecks enabled assert-fail.
+  Run it manually any time with `systemctl --user start db-backup.service`.
+
+**Restore** (manual by design - the schema is owned by golang-migrate and by the
+`vote_migration` role, so a full-object restore as `postgres` would recreate objects under
+the wrong owner and break the model; restore data only, into a migrated database):
+
+```sh
+# 1. Stop the backend (maintenance window), then ensure the schema exists at the
+#    backup's version: fresh container -> run migrations (roles/db-migrate)
+#    up to that version, or current HEAD for a same-version backup.
+# 2. Restore (reference data ships in the migrations, so exclude it - it is in
+#    the dump too and would collide):
+podman exec -i -e PGPASSWORD=<postgres-password> drogon-postgres \
+  pg_restore -U postgres -d vote --data-only --disable-triggers \
+  -T countries -T languages -T regions < <backup-dir>/vote-backup.dump
+#    Restoring into a non-empty database: TRUNCATE the application tables first
+#    (or drop and recreate the database, re-run migrations, then load data).
+# 3. Start the backend, verify GET /health, smoke-test a login.
+```
+
+The dumps are made with `--no-owner --no-privileges`, so a data-only restore recreates
+data under the migrated schema's existing owners/grants; sequences are restored with the
+data. A full-object restore into an empty database (`pg_restore --no-owner
+--no-privileges`) also works mechanically but leaves objects owned by the restoring role -
+re-run `roles/db-users` + `roles/db-migrate` afterwards to realign ownership and grants.
 
 ## Health endpoint
 

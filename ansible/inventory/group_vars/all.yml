@@ -32,6 +32,11 @@ vote_backend_db_maintenance_user: vote_maintenance
 vote_backend_db_maintenance_password: "{{ vault_db_maintenance_password }}"
 vote_backend_db_migration_user: vote_migration
 vote_backend_db_migration_password: "{{ vault_db_migration_password }}"
+# Dedicated backup role (roles/db-backup): member of PostgreSQL's built-in
+# pg_read_all_data, so it can dump the whole database but write or drop
+# nothing in it. Created by roles/db-users like the other roles.
+vote_backend_db_backup_user: vote_backup
+vote_backend_db_backup_password: "{{ vault_db_backup_password }}"
 
 # Schema migrations (roles/db-migrate, golang-migrate).
 # The tool runs as a throwaway container; bump the tag (or pin a digest) when
@@ -58,6 +63,33 @@ vote_backend_rejected_answer_submissions_retention_days: 30
 # whose ends_at is already in the past by the retention period are removed.
 vote_backend_maintenance_windows_retention_days: 30
 vote_backend_db_maintenance_schedule: daily
+
+# db backup (roles/db-backup): logical backup via pg_dump custom format,
+# streamed out of the database container to a target directory. Rotation
+# is keep-1 for data protection: each successful run writes a temp file
+# in the target directory, verifies it (pg_restore --list) and fsyncs it,
+# then atomically renames it over the fixed backup filename - the
+# previous backup is deleted by that rename, and a failed run leaves it
+# untouched. A sha256 sidecar (<filename>.sha256) is kept next to it.
+#
+# Set to false to skip the role entirely.
+vote_backend_db_backup_enabled: true
+# systemd OnCalendar for the backup timer. Default: every 12 hours.
+vote_backend_db_backup_schedule: "*-*-* 02,14:00:00"
+# Target directory. Default is a host directory (devel/stage). Prod
+# overrides this with the mountpoint of the external USB drive, together
+# with vote_backend_db_backup_require_mount - see group_vars/prod/vars.yml
+# (to be filled in when the prod backup drive is provisioned; until then
+# prod deploys must set vote_backend_db_backup_enabled: false there).
+vote_backend_db_backup_target_dir: "{{ ansible_facts['env']['HOME'] }}/.local/share/vote-backend/backups"
+# Fixed backup filename inside the target directory.
+vote_backend_db_backup_filename: "vote-backup.dump"
+# When true, both the role and db-backup.sh refuse a target directory
+# that is not an existing mountpoint, so a missing USB stick fails loudly
+# instead of silently backing up to the internal disk. Set the expected
+# mountpoint below as well on prod.
+vote_backend_db_backup_require_mount: false
+vote_backend_db_backup_mountpoint: ""
 
 # When true the container image is BUILT on the target host from the checked-out
 # repo (vote_backend_project_root) and config.json/sql are copied from the repo
@@ -291,6 +323,11 @@ vote_backend_beszel_ntfy_url: "ntfy://ntfy.sh/{{ vault_beszel_ntfy_topic }}"
 #     `daily`), grace 1 h, timezone = host timezone. Pinged at the end of
 #     db-maintenance.sh; any failed SQL task makes the script exit 1 and
 #     ping <url>/<failed-count> instead.
+#   vault_healthchecks_db_backup_ping_url  "vote-backend db-backup"
+#     OnCalendar schedule *-*-* 02,14:00:00 (the db-backup timer), grace
+#     2 h, timezone = host timezone. Pinged by db-backup.sh: /start up
+#     front, bare URL after a verified backup was installed, /1 on any
+#     failure (the previous backup is kept in that case).
 #
 # Each environment needs its OWN pair of checks: a dev heartbeat must never
 # satisfy the prod check and mask a prod outage. Until a pair exists for an
@@ -304,6 +341,7 @@ vote_backend_beszel_ntfy_url: "ntfy://ntfy.sh/{{ vault_beszel_ntfy_topic }}"
 vote_backend_healthchecks_enabled: true
 vote_backend_healthchecks_backend_ping_url: "{{ vault_healthchecks_backend_ping_url }}"
 vote_backend_healthchecks_db_maintenance_ping_url: "{{ vault_healthchecks_db_maintenance_ping_url }}"
+vote_backend_healthchecks_db_backup_ping_url: "{{ vault_healthchecks_db_backup_ping_url }}"
 # systemd calendar for the heartbeat probe. Keep the healthchecks.io check's
 # period in step with this (5 min here, 10 min grace there).
 vote_backend_healthcheck_schedule: "*:0/5"
@@ -311,6 +349,9 @@ vote_backend_healthcheck_schedule: "*:0/5"
 # timer's own schedule so the check can be aligned by reading both; if
 # vote_backend_db_maintenance_schedule changes, update this to match.
 vote_backend_healthchecks_db_maintenance_schedule: "*-*-* 00:00:00"
+# OnCalendar expression for the db-backup check. Keep in step with
+# vote_backend_db_backup_schedule and the check's schedule in the UI.
+vote_backend_healthchecks_db_backup_schedule: "*-*-* 02,14:00:00"
 
 # Direct ntfy publishing for the systemd OnFailure handler (the publish API
 # counterpart of the Beszel Shoutrrr URL above). Reuses the same vaulted

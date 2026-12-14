@@ -1,0 +1,10 @@
+[Unit]
+Description=Timer for PostgreSQL database backups (managed by Ansible)
+
+[Timer]
+OnCalendar={{ vote_backend_db_backup_schedule }}
+Persistent=true
+RandomizedDelaySec=120s
+
+[Install]
+WantedBy=default.target

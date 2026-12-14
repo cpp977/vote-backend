@@ -39,6 +39,9 @@
     # db-maintenance then runs without the OnFailure hook or ping URL.
     vote_backend_beszel_enabled: false
     vote_backend_healthchecks_enabled: false
+    # No backup in the ephemeral test deployment either: the database is
+    # recreated from migrations/ and seed/ on every run.
+    vote_backend_db_backup_enabled: false
 
   roles:
     - role: pre-steps

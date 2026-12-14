@@ -1,0 +1,18 @@
+---
+galaxy_info:
+  description: >-
+    Deploys a scheduled logical PostgreSQL backup (pg_dump custom format)
+    for vote-backend: one verified backup file on a configurable target
+    directory (USB drive on prod, host directory on devel/stage), where
+    each successful run atomically replaces - and thereby deletes - the
+    previous backup. Reports to healthchecks.io and pushes direct ntfy
+    alerts on failure.
+  author: vote-backend
+  license: MIT
+  min_ansible_version: "2.14"
+  platforms:
+    - name: Debian
+      versions:
+        - trixie
+
+dependencies: []

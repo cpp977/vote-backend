@@ -23,6 +23,10 @@
 #      the hub over the tailnet (see roles/beszel)
 #   9. Deploys the healthchecks.io heartbeat (probes /health every 5 minutes,
 #      pings out) and the ntfy OnFailure handler (see roles/healthchecks)
+#  10. Deploys the scheduled PostgreSQL backup (single keep-1 pg_dump file
+#      on a configurable target directory, see roles/db-backup) - disabled
+#      until the prod USB backup drive is provisioned (see
+#      group_vars/prod/vars.yml)
 #
 # The nginx reverse proxy terminates TLS for {{ vote_backend_acme_domain }} and
 # proxies to vote-backend. Point the public DNS name {{ vote_backend_acme_domain }}
@@ -78,3 +82,5 @@
       when: vote_backend_beszel_enabled | bool
     - role: healthchecks
       when: vote_backend_healthchecks_enabled | bool
+    - role: db-backup
+      when: vote_backend_db_backup_enabled | bool

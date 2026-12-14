@@ -19,6 +19,8 @@
 #      the hub over the tailnet on port 8091 (see roles/beszel)
 #   8. Deploys the healthchecks.io heartbeat (probes /health every 5 minutes,
 #      pings out) and the ntfy OnFailure handler (see roles/healthchecks)
+#   9. Deploys the scheduled PostgreSQL backup (single keep-1 pg_dump file
+#      on a configurable target directory, see roles/db-backup)
 #
 # The demo/fixture data from seed/ is deliberately NOT loaded here: a
 # persistent deployment starts with an empty database and no users. Create the
@@ -52,3 +54,5 @@
       when: vote_backend_beszel_enabled | bool
     - role: healthchecks
       when: vote_backend_healthchecks_enabled | bool
+    - role: db-backup
+      when: vote_backend_db_backup_enabled | bool

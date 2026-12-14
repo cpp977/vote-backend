@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Managed by Ansible — roles/db-backup
+# Do not edit by hand; changes will be overwritten on next deploy.
+#
+# Logical backup of the vote database as a single pg_dump custom-format
+# file, with an aggressive keep-1 rotation for data protection: exactly
+# one backup exists in the target directory at any time. The new dump is
+# written to a temporary file *in the target directory* (same filesystem,
+# so the final rename is atomic), verified, fsynced, and only then
+# renamed over the fixed backup name - which atomically replaces (and
+# thereby deletes) the previous backup. Any failure before the rename
+# leaves the previous, known-good backup untouched.
+#
+# The dump runs online (pg_dump takes a consistent snapshot), streamed
+# out of the database container as the dedicated vote_backup role
+# (pg_read_all_data: can read everything, write nothing). The archive is
+# verified with pg_restore --list inside the container, so the check uses
+# a version-matched binary and needs no PostgreSQL client on the host.
+# That proves the archive is structurally sound; it is not a full
+# restore test - see the restore procedure in AGENTS.md.
+#
+# Outcome is pinged to healthchecks.io: /start up front, then the bare
+# URL on success or /1 on failure. Pings are best effort; a failed ping
+# never masks the job's own result. On failure the script exits 1, so
+# the systemd unit enters the failed state and its OnFailure ntfy push
+# (and the healthchecks.io check, via the /1 ping and via silence past
+# period+grace) alert.
+set -uo pipefail
+
+ENV_FILE="{{ '/home/' + vote_backend_container_user + '/.config/vote-backend/db-backup.env' }}"
+# shellcheck disable=SC1090
+source "$ENV_FILE"
+
+# --- configuration (from db-backup.env) -----------------------------------
+# DB_BACKUP_CONTAINER  podman container running PostgreSQL
+# PGDATABASE           database to dump
+# PGUSER / PGPASSWORD  dedicated backup role credentials
+# DB_BACKUP_TARGET_DIR directory holding the single backup file
+# DB_BACKUP_FILENAME   fixed backup filename inside the target directory
+# DB_BACKUP_REQUIRE_MOUNT  "true" to refuse a target directory that is not
+#                      on a mounted filesystem (external USB drive)
+# DB_BACKUP_MOUNTPOINT mountpoint the target must live on when
+#                      DB_BACKUP_REQUIRE_MOUNT is true ("" = any mount)
+# HC_DB_BACKUP_PING_URL  healthchecks.io ping URL (empty = no pings)
+
+# Mutual exclusion: a wedged or still-running previous run must not race
+# a new one (two dumps would fight over the same temp namespace and the
+# rename). flock on a file in the state directory, held for the whole run.
+STATE_DIR="{{ '/home/' + vote_backend_container_user + '/.local/share/vote-backend' }}"
+LOCK_FILE="${STATE_DIR}/db-backup.lock"
+mkdir -p "$STATE_DIR"
+
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+    echo "[$(date -Is)] another db-backup run is in progress, skipping" >&2
+    exit 0
+fi
+
+TMP_FILE=""
+CHECKSUM_TMP=""
+cleanup() {
+    # Only ever removes temp files created by this run; the live backup
+    # (DB_BACKUP_FILENAME) is never touched here.
+    [ -n "$TMP_FILE" ] && rm -f -- "$TMP_FILE"
+    [ -n "$CHECKSUM_TMP" ] && rm -f -- "$CHECKSUM_TMP"
+    return 0
+}
+trap cleanup EXIT
+
+# Ping healthchecks.io. $1 is "" (success), "/start" or "/1".
+# A non-"OK" body only warns: healthchecks.io answers unknown UUIDs with
+# 200 too, so the body is the only hint of a wrong/rotated URL, and the
+# resulting silence makes the check go down and alert on its own.
+ping_hc() {
+    local suffix="$1" response
+
+    if [ -z "${HC_DB_BACKUP_PING_URL:-}" ]; then
+        return 0
+    fi
+
+    if ! response=$(curl -fsS -m 10 --retry 5 "${HC_DB_BACKUP_PING_URL%/}${suffix}" 2>&1); then
+        echo "[$(date -Is)] WARNING: healthchecks.io ping${suffix} request failed: $response" >&2
+        return 0
+    fi
+
+    if [ "$response" != "OK" ]; then
+        echo "[$(date -Is)] WARNING: healthchecks.io ping${suffix} answered '$response' instead of OK (check the ping URL)" >&2
+    fi
+    return 0
+}
+
+fail() {
+    echo "[$(date -Is)] FAILED: $1" >&2
+    ping_hc "/1"
+    exit 1
+}
+
+# --- preflight ------------------------------------------------------------
+# The target directory must exist (Ansible creates it) and be writable.
+# With DB_BACKUP_REQUIRE_MOUNT the directory must additionally be on a
+# real mount: on prod the target is a USB drive, and without this check
+# a missing/unmounted stick would silently turn the backup into a file
+# on the internal disk (and the *old* backup would silently stop being
+# replaced) instead of failing loudly.
+if [ ! -d "${DB_BACKUP_TARGET_DIR:-}" ]; then
+    fail "backup target directory ${DB_BACKUP_TARGET_DIR:-<unset>} does not exist"
+fi
+
+if [ "${DB_BACKUP_REQUIRE_MOUNT:-false}" = "true" ]; then
+    if ! mountpoint -q -- "$DB_BACKUP_TARGET_DIR"; then
+        fail "backup target directory $DB_BACKUP_TARGET_DIR is not a mountpoint (USB drive mounted?)"
+    fi
+    if [ -n "${DB_BACKUP_MOUNTPOINT:-}" ] && [ "$DB_BACKUP_TARGET_DIR" != "$DB_BACKUP_MOUNTPOINT" ]; then
+        fail "backup target directory $DB_BACKUP_TARGET_DIR is not the configured mountpoint ${DB_BACKUP_MOUNTPOINT}"
+    fi
+fi
+
+ping_hc "/start"
+
+# --- dump -----------------------------------------------------------------
+# Temp file lives in the target directory: the later rename stays on one
+# filesystem (atomic replace) and the dump never touches internal disk.
+TMP_FILE=$(mktemp "${DB_BACKUP_TARGET_DIR}/.${DB_BACKUP_FILENAME}.tmp.XXXXXXXXXX") \
+    || fail "cannot create temp file in $DB_BACKUP_TARGET_DIR"
+chmod 600 "$TMP_FILE"
+
+echo "[$(date -Is)] dumping database $PGDATABASE from container $DB_BACKUP_CONTAINER"
+# Custom format (-Fc): single compressed file, restorable/selectable with
+# pg_restore. The dedicated backup role only reads; pg_dump exits non-zero
+# if it cannot produce a complete, consistent snapshot.
+if ! podman exec -i "$DB_BACKUP_CONTAINER" \
+        env PGPASSWORD="$PGPASSWORD" \
+        pg_dump -U "$PGUSER" -d "$PGDATABASE" -Fc \
+        --no-owner --no-privileges > "$TMP_FILE"; then
+    fail "pg_dump failed"
+fi
+
+if [ ! -s "$TMP_FILE" ]; then
+    fail "pg_dump produced an empty file"
+fi
+
+# --- verify ---------------------------------------------------------------
+# Refuse to replace the last known-good backup with a corrupt one: list
+# the archive's table of contents with the container's own pg_restore.
+# --no-owner/--no-privileges on the dump means a restore recreates objects
+# owned by the restoring role, which is what the documented data-only
+# restore into a migrated database expects.
+echo "[$(date -Is)] verifying backup archive"
+if ! podman exec -i "$DB_BACKUP_CONTAINER" \
+        pg_restore --list < "$TMP_FILE" > /dev/null; then
+    fail "backup verification failed (pg_restore --list)"
+fi
+
+# --- publish (atomic replace, keep-1) -------------------------------------
+sync "$TMP_FILE" || fail "cannot fsync new backup"
+BACKUP_PATH="${DB_BACKUP_TARGET_DIR}/${DB_BACKUP_FILENAME}"
+CHECKSUM_PATH="${BACKUP_PATH}.sha256"
+CHECKSUM_TMP=$(mktemp "${DB_BACKUP_TARGET_DIR}/.${DB_BACKUP_FILENAME}.sha256.tmp.XXXXXXXXXX") \
+    || fail "cannot create temp checksum file in $DB_BACKUP_TARGET_DIR"
+chmod 600 "$CHECKSUM_TMP"
+# Checksum of the temp content, recorded under the final filename so a
+# later `sha256sum -c vote-backup.dump.sha256` in the target directory
+# validates the live backup.
+sha256sum "$TMP_FILE" | awk -v name="$DB_BACKUP_FILENAME" '{print $1"  "name}' > "$CHECKSUM_TMP"
+sync "$CHECKSUM_TMP" || fail "cannot fsync checksum file"
+
+echo "[$(date -Is)] installing new backup as $BACKUP_PATH (replaces previous backup)"
+mv -f -- "$TMP_FILE" "$BACKUP_PATH" || fail "cannot install new backup"
+TMP_FILE=""
+mv -f -- "$CHECKSUM_TMP" "$CHECKSUM_PATH" || fail "cannot install checksum file"
+CHECKSUM_TMP=""
+# Make the renames themselves durable. Directory sync is best effort:
+# some USB filesystems reject fsync on a directory.
+sync "$DB_BACKUP_TARGET_DIR" || true
+
+echo "[$(date -Is)] backup complete: $BACKUP_PATH ($(stat -c %s "$BACKUP_PATH") bytes)"
+ping_hc ""
