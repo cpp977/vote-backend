@@ -28,3 +28,14 @@ vote_backend_start_services_at_boot: true
 vote_backend_app_reset_url: "https://reset.vote4it.org"
 
 vote_backend_allowed_origin: "https://reset.vote4it.org"
+
+# --- Database backup (roles/db-backup) -----------------------------------
+# Disabled for now: the prod backup target will be a directory on an
+# external USB drive (mountpoint and encryption still to be provisioned).
+# Until vote_backend_db_backup_target_dir points at that mountpoint with
+# vote_backend_db_backup_require_mount: true - and the prod vault entries
+# vault_db_backup_password / vault_healthchecks_db_backup_ping_url exist
+# on the vault-keeping machine - a prod deploy must not enable the role:
+# it would otherwise back up to the default host directory and assert on
+# the missing prod vault ping URL.
+vote_backend_db_backup_enabled: false

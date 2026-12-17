@@ -9,12 +9,13 @@
   changed_when: false
   # `monitoring` is in the list so `--tags monitoring` works on its own: the
   # beszel and healthchecks roles need vote_backend_container_user and do
-  # not derive it themselves.
-  tags: [maintenance, db, monitoring, healthchecks]
+  # not derive it themselves. `backup` likewise so `--tags backup` works
+  # for the db-backup role.
+  tags: [maintenance, db, monitoring, healthchecks, backup]
 
 - ansible.builtin.set_fact:
     vote_backend_container_user: "{{ vote_backend_container_user_full.stdout }}"
   # Tagged for the same reason as the lookup above: without it `--tags
   # monitoring` runs the lookup but skips the fact, leaving
   # vote_backend_container_user undefined for the beszel/healthchecks roles.
-  tags: [maintenance, db, monitoring, healthchecks]
+  tags: [maintenance, db, monitoring, healthchecks, backup]

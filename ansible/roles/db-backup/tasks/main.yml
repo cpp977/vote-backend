@@ -1,0 +1,213 @@
+---
+# roles/db-backup/tasks/main.yml
+#
+# only restarted/reloaded when something actually changed, via `when`.
+
+- name: Assert required variables are defined
+  ansible.builtin.assert:
+    that:
+      - vote_backend_db_container_name is defined
+      - vote_backend_db_name is defined
+      - vote_backend_db_backup_user is defined
+      - vote_backend_db_backup_password is defined
+      - vote_backend_db_backup_target_dir is defined
+      - vote_backend_db_backup_filename is defined
+      - vote_backend_db_backup_schedule is defined
+    fail_msg: >-
+      db-backup role requires vote_backend_db_* variables to be set in
+      the inventory (group_vars/host_vars)
+  tags: [backup, db, always]
+
+# The OnFailure ntfy hook (notify-failure@, deployed by roles/healthchecks)
+# and the healthchecks.io ping need the check's ping URL from the vault.
+# Assert it here as well as in roles/healthchecks: this role also runs in
+# the integration-test deployment scenario where healthchecks is disabled
+# and the unit is deployed without the hook.
+- name: Assert healthchecks ping URL when healthchecks monitoring is enabled
+  ansible.builtin.assert:
+    that:
+      - vote_backend_healthchecks_db_backup_ping_url is defined
+      - vote_backend_healthchecks_db_backup_ping_url | length > 0
+    fail_msg: >-
+      vote_backend_healthchecks_enabled is true but
+      vault_healthchecks_db_backup_ping_url is not set. Create the
+      "vote-backend db-backup" check in the healthchecks.io UI and
+      vault its ping URL, or set vote_backend_healthchecks_enabled: false.
+  when: vote_backend_healthchecks_enabled | default(false) | bool
+  tags: [backup, db, monitoring, healthchecks]
+
+# A mounted backup target (prod USB drive) must already exist before any
+# directory creation: the playbook must never create the mountpoint
+# directory on the internal disk - db-backup.sh would then happily back
+# up there while the real stick sits unmounted beside it. The script's
+# mountpoint preflight (vote_backend_db_backup_require_mount) is the
+# second line of defence at run time.
+- name: Assert backup target is a live mountpoint when a mount is required
+  ansible.builtin.stat:
+    path: "{{ vote_backend_db_backup_target_dir }}"
+  register: db_backup_target_stat
+  when: vote_backend_db_backup_require_mount | default(false) | bool
+  tags: [backup, db]
+
+- name: Read the backup target mount state
+  ansible.builtin.command:
+    argv: [mountpoint, "-q", "--", "{{ vote_backend_db_backup_target_dir }}"]
+  register: db_backup_target_mount
+  changed_when: false
+  failed_when: false
+  when:
+    - vote_backend_db_backup_require_mount | default(false) | bool
+    - db_backup_target_stat.stat.exists | default(false)
+  tags: [backup, db]
+
+- name: Stop on an unmounted backup target
+  ansible.builtin.assert:
+    that:
+      - db_backup_target_stat.stat.exists | default(false)
+      - db_backup_target_mount.rc | default(1) == 0
+    fail_msg: >-
+      vote_backend_db_backup_require_mount is true but
+      {{ vote_backend_db_backup_target_dir }} is not an existing
+      mountpoint. Mount the backup drive first (or set
+      vote_backend_db_backup_require_mount: false for a host directory).
+  when: vote_backend_db_backup_require_mount | default(false) | bool
+  tags: [backup, db]
+
+- name: Look up numeric UID for the container user
+  ansible.builtin.command: id -u {{ vote_backend_container_user }}
+  register: db_backup_uid_lookup
+  changed_when: false
+  tags: [backup, db]
+
+- name: Set fact for XDG_RUNTIME_DIR used by user-scope systemd calls
+  ansible.builtin.set_fact:
+    db_backup_xdg_runtime_dir: "/run/user/{{ db_backup_uid_lookup.stdout }}"
+  tags: [backup, db]
+
+- name: Check current linger status for container user
+  ansible.builtin.command: loginctl show-user {{ vote_backend_container_user }} --property=Linger
+  register: db_backup_linger_status
+  changed_when: false
+  failed_when: false
+  tags: [backup, db]
+
+- name: Enable lingering for container user (required for user-scope systemd timers to persist)
+  ansible.builtin.command: loginctl enable-linger {{ vote_backend_container_user }}
+  changed_when: true
+  when: "'Linger=yes' not in db_backup_linger_status.stdout"
+  tags: [backup, db]
+
+- name: Ensure user systemd directory exists
+  ansible.builtin.file:
+    path: "/home/{{ vote_backend_container_user }}/.config/systemd/user"
+    state: directory
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0755"
+  tags: [backup, db]
+
+- name: Ensure local bin directory exists
+  ansible.builtin.file:
+    path: "/home/{{ vote_backend_container_user }}/.local/bin"
+    state: directory
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0755"
+  tags: [backup, db]
+
+- name: Ensure vote-backend config directory exists
+  ansible.builtin.file:
+    path: "/home/{{ vote_backend_container_user }}/.config/vote-backend"
+    state: directory
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0755"
+  tags: [backup, db]
+
+- name: Ensure vote-backend state directory exists (backup lock file)
+  ansible.builtin.file:
+    path: "/home/{{ vote_backend_container_user }}/.local/share/vote-backend"
+    state: directory
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0755"
+  tags: [backup, db]
+
+- name: Ensure backup target directory exists
+  # Skipped when a mount is required: the mountpoint must pre-exist as a
+  # mount (asserted above), never be created on the internal disk.
+  ansible.builtin.file:
+    path: "{{ vote_backend_db_backup_target_dir }}"
+    state: directory
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0700"
+  when: not (vote_backend_db_backup_require_mount | default(false) | bool)
+  tags: [backup, db]
+
+- name: Deploy backup credentials env file for backup script
+  ansible.builtin.template:
+    src: db-backup.env.j2
+    dest: "/home/{{ vote_backend_container_user }}/.config/vote-backend/db-backup.env"
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0600"
+  register: db_backup_env_deploy
+  no_log: true  # avoid leaking vote_backend_db_backup_password into playbook output/logs
+  tags: [backup, db]
+
+- name: Deploy backup script
+  ansible.builtin.template:
+    src: db-backup.sh.j2
+    dest: "/home/{{ vote_backend_container_user }}/.local/bin/db-backup.sh"
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0755"
+  register: db_backup_script_deploy
+  tags: [backup, db]
+
+- name: Deploy systemd user service unit
+  ansible.builtin.template:
+    src: db-backup.service.j2
+    dest: "/home/{{ vote_backend_container_user }}/.config/systemd/user/db-backup.service"
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0644"
+  register: db_backup_service_unit_deploy
+  tags: [backup, db]
+
+- name: Deploy systemd user timer unit
+  ansible.builtin.template:
+    src: db-backup.timer.j2
+    dest: "/home/{{ vote_backend_container_user }}/.config/systemd/user/db-backup.timer"
+    owner: "{{ vote_backend_container_user }}"
+    mode: "0644"
+  register: db_backup_timer_unit_deploy
+  tags: [backup, db]
+
+- name: Reload systemd user daemon if either unit file changed
+  ansible.builtin.systemd:
+    daemon_reload: true
+    scope: user
+  become: true
+  become_user: "{{ vote_backend_container_user }}"
+  environment:
+    XDG_RUNTIME_DIR: "{{ db_backup_xdg_runtime_dir }}"
+  when: db_backup_service_unit_deploy.changed or db_backup_timer_unit_deploy.changed
+  tags: [backup, db]
+
+- name: Enable and start the db-backup timer
+  ansible.builtin.systemd:
+    name: db-backup.timer
+    scope: user
+    enabled: true
+    state: started
+  become: true
+  become_user: "{{ vote_backend_container_user }}"
+  environment:
+    XDG_RUNTIME_DIR: "{{ db_backup_xdg_runtime_dir }}"
+  tags: [backup, db]
+
+- name: Restart db-backup timer if script or credentials changed
+  ansible.builtin.systemd:
+    name: db-backup.timer
+    scope: user
+    state: restarted
+  become: true
+  become_user: "{{ vote_backend_container_user }}"
+  environment:
+    XDG_RUNTIME_DIR: "{{ db_backup_xdg_runtime_dir }}"
+  when: db_backup_script_deploy.changed or db_backup_env_deploy.changed
+  tags: [backup, db]
