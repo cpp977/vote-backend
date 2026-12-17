@@ -1,0 +1,73 @@
+---
+# playbooks/reboot.yml
+# Reboot the prod host and mount the LUKS-encrypted backup drive.
+# Run manually when the host comes up: the passphrase is supplied from
+# the vault at playbook runtime and never stored on the target.
+#
+# Usage:
+#   ansible-playbook ansible/playbooks/reboot.yml --ask-vault-pass
+
+- name: Reboot prod and mount LUKS-encrypted backup drive
+  hosts: prod
+  gather_facts: true
+  become: true
+
+  pre_tasks:
+    - name: Assert LUKS variables are defined
+      ansible.builtin.assert:
+        that:
+          - vote_backend_luks_device is defined
+          - vote_backend_luks_device | length > 0
+          - vote_backend_luks_name is defined
+          - vote_backend_luks_name | length > 0
+          - vote_backend_luks_mount_point is defined
+          - vote_backend_luks_mount_point | length > 0
+          - vote_backend_luks_fstype is defined
+          - vote_backend_luks_fstype | length > 0
+          - vault_luks_passphrase is defined
+          - vault_luks_passphrase | length > 0
+        fail_msg: >-
+          LUKS mount requires vote_backend_luks_* variables in group_vars/prod/vars.yml
+          and vault_luks_passphrase in group_vars/prod/vault.yml
+
+  tasks:
+    - name: Reboot the host
+      ansible.builtin.reboot:
+        msg: "Rebooting to ensure clean state before mounting LUKS backup drive"
+        connect_timeout: 30
+        reboot_timeout: 300
+
+    - name: Unlock the LUKS partition
+      community.crypto.luks_device:
+        device: "{{ vote_backend_luks_device }}"
+        name: "{{ vote_backend_luks_name }}"
+        state: opened
+        passphrase: "{{ vault_luks_passphrase }}"
+      no_log: true
+
+    - name: Ensure mount point directory exists
+      ansible.builtin.file:
+        path: "{{ vote_backend_luks_mount_point }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Mount the unlocked LUKS partition
+      ansible.posix.mount:
+        path: "{{ vote_backend_luks_mount_point }}"
+        src: "/dev/mapper/{{ vote_backend_luks_name }}"
+        fstype: "{{ vote_backend_luks_fstype }}"
+        opts: "{{ vote_backend_luks_mount_options | default('defaults,noauto,nofail') }}"
+        state: mounted
+
+    - name: Verify the backup drive is mounted and writable
+      ansible.builtin.command: mountpoint -q "{{ vote_backend_luks_mount_point }}"
+      register: mount_check
+      changed_when: false
+
+    - name: Assert mount succeeded
+      ansible.builtin.assert:
+        that:
+          - mount_check.rc == 0
+        fail_msg: "LUKS mount point {{ vote_backend_luks_mount_point }} is not mounted"

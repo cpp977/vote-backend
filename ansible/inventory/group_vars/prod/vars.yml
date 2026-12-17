@@ -42,3 +42,23 @@ vote_backend_db_backup_enabled: true
 vote_backend_db_backup_target_dir: "/mnt/vote_backup"
 vote_backend_db_backup_require_mount: true
 vote_backend_db_backup_mountpoint: "/mnt/vote_backup"
+
+# --- LUKS encrypted backup drive (roles/luks-mount) ----------------------
+# The prod backup target is a LUKS-encrypted partition on an external USB
+# drive. This role configures /etc/crypttab and /etc/fstab so the partition
+# unlocks and mounts at boot, before user-scope services start. The passphrase
+# is stored in the vault (vault_luks_passphrase).
+# Enable this role on prod once the drive is provisioned and the vault entry exists.
+vote_backend_luks_enabled: false
+# UUID of the LUKS partition (from `blkid /dev/sdXN`). Use /dev/disk/by-uuid/...
+vote_backend_luks_device: "/dev/disk/by-uuid/13829194-6925-43ec-bb93-52b9d6f111ca"
+# Mapper name for the unlocked device (appears as /dev/mapper/secure)
+vote_backend_luks_name: "secure"
+# Mount point where the unlocked partition will be mounted
+vote_backend_luks_mount_point: "/mnt/vote_backup"
+# Filesystem type on the LUKS partition (ext4, xfs, etc.)
+vote_backend_luks_fstype: "ext4"
+# Mount options for /etc/fstab
+vote_backend_luks_mount_options: "defaults,noauto,nofail"
+# Passphrase for the LUKS partition (from vault)
+vote_backend_luks_passphrase: "{{ vault_luks_passphrase }}"

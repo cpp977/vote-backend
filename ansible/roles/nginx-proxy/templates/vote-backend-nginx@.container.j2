@@ -45,4 +45,7 @@ After=vote-backend@%i.service
 Requires=vote-backend@%i.service
 
 [Install]
-{% if vote_backend_start_services_at_boot %}WantedBy=default.target{% endif %}
+{% if vote_backend_start_services_at_boot %}
+WantedBy=default.target
+DefaultInstance={{ vote_backend_image_tag }}
+{% endif %}
