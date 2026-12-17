@@ -38,4 +38,7 @@ vote_backend_allowed_origin: "https://reset.vote4it.org"
 # on the vault-keeping machine - a prod deploy must not enable the role:
 # it would otherwise back up to the default host directory and assert on
 # the missing prod vault ping URL.
-vote_backend_db_backup_enabled: false
+vote_backend_db_backup_enabled: true
+vote_backend_db_backup_target_dir: "/mnt/vote_backup"
+vote_backend_db_backup_require_mount: true
+vote_backend_db_backup_mountpoint: "/mnt/vote_backup"
