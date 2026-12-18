@@ -25,5 +25,6 @@
     "argon2",
     "picojson",
     "doctest"
-  ]
+  ],
+  "builtin-baseline": "5cfbd2786baf4dd145095ca44458181cc8dfacfe"
 }
