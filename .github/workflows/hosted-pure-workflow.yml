@@ -83,12 +83,8 @@ jobs:
             !${{ env._VCPKG_ }}/downloads
             !${{ env._VCPKG_ }}/installed
           # The key is composed in a way that it gets properly invalidated whenever a different version of vcpkg is being used.
-          # The restore key keeps the checkout itself (vcpkg executable, ports) when only the pinned commit moved, so a
-          # vcpkg bump does not also cold-start the bootstrap.
           key: |
             vcpkg-${{ hashFiles( '.git/modules/vcpkg/HEAD' )}}
-          restore-keys: |
-            vcpkg-
 
       - name: Expose the PostgreSQL server binaries
         # The integration suite has a container-free path (VOTE_BACKEND_NATIVE=1) that
