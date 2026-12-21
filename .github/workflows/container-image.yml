@@ -91,9 +91,20 @@ jobs:
           test -n "$version"
           echo "image=localhost/vote-backend:$version" >> "$GITHUB_OUTPUT"
 
+      - name: Restore vcpkg binary packages for the image build
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.vcpkg-binary-cache-image
+          key: vcpkg-bin-image-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ports/**', 'Containerfile') }}
+          restore-keys: |
+            vcpkg-bin-image-
+
       - name: Build the container image
         run: |
-          podman build --layers --file Containerfile --tag "${{ steps.tag.outputs.image }}" .
+          mkdir -p .vcpkg-binary-cache-image
+          podman build --layers \
+            --volume "$PWD/.vcpkg-binary-cache-image:/vcpkg-bin:z" \
+            --file Containerfile --tag "${{ steps.tag.outputs.image }}" .
 
       - name: Check the runtime stage
         # A successful build says nothing about the runtime stage: a missing

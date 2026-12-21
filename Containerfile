@@ -66,6 +66,11 @@ COPY ports/ ./ports/
 ENV VCPKG_INSTALLED_DIR=/src/vcpkg_installed \
     VCPKG_OVERLAY_PORTS=/src/ports
 
+# Compiled vcpkg packages are cached here. In CI this directory is a host
+# folder mounted with `podman build --volume`; locally it is just an empty dir.
+ENV VCPKG_DEFAULT_BINARY_CACHE=/vcpkg-bin
+RUN mkdir -p "${VCPKG_DEFAULT_BINARY_CACHE}"
+
 # --clean-after-build drops the per-package build trees again: they are only
 # needed to produce vcpkg_installed, and keeping them would make this layer (and
 # therefore the cached image) needlessly large. The bootstrap leaves the binary

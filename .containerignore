@@ -21,6 +21,9 @@ vcpkg/packages
 vcpkg/vcpkg_installed
 vcpkg_installed
 
+.vcpkg-binary-cache
+.vcpkg-binary-cache-image
+
 # Local build trees, caches and editor state
 builds
 .eca
