@@ -31,11 +31,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Indicates the location of the vcpkg as a Git submodule of the project repository.
-  # Not using "VCPKG_ROOT" because a variable with the same name is defined in the VS's
-  # Developer Command Prompt environment in VS 2022 17.6, which would override this one
-  # if it had the same name.
-  _VCPKG_: ${{ github.workspace }}/vcpkg
   # Let's use GitHub Action cache as storage for the vcpkg Binary Caching feature.
   # Each package archive becomes one cache entry, and all of them together share
   # the repository's cache budget (10 GB by default, LRU eviction, entries idle
@@ -43,7 +38,7 @@ env:
   # entry created by a `pull_request` run is scoped to refs/pull/<n>/merge and
   # can never be restored by another run, so writing it would only evict the
   # caches that every other run depends on.
-  VCPKG_BINARY_SOURCES: ${{ github.ref == 'refs/heads/main' && 'clear;x-gha,readwrite' || 'clear;x-gha,read' }}
+  VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/.vcpkg-binary-cache,readwrite
 
 jobs:
   build-and-test:
@@ -56,36 +51,26 @@ jobs:
           submodules: true
           fetch-depth: 0
 
-      # Set env vars needed for vcpkg to leverage the GitHub Action cache as a storage
-      # for Binary Caching.
-      - uses: actions/github-script@v7
-        with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
       # Setup the build machine with the most recent versions of CMake and Ninja. Both are cached if not already: on subsequent runs both will be quickly restored from GitHub cache service.
       - uses: lukka/get-cmake@latest
 
-      # Restore vcpkg from the GitHub Action cache service. Note that packages are restored by vcpkg's binary caching
-      # when it is being run afterwards by CMake.
-      - name: Restore vcpkg
+      - name: Compute vcpkg binary cache key parts
+        id: abi
+        run: |
+          # vcpkg's ABI hash depends on the compiler and the vcpkg scripts, so both
+          # belong in the key; otherwise a runner image update would leave a useless
+          # exact hit that is never re-saved.
+          cc_id="$(c++ --version | head -n1 | tr -c 'A-Za-z0-9.\n' '-')"
+          echo "compiler=${cc_id}" >> "$GITHUB_OUTPUT"
+          echo "vcpkg=$(git -C vcpkg rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore vcpkg binary packages
         uses: actions/cache@v4
         with:
-          # The first path is the location of vcpkg: it contains the vcpkg executable and
-          # its data files. The paths starting with '!' are exclusions: they contain
-          # temporary files generated during the build of the installed packages. Package
-          # archives themselves are not cached here - they go to the GitHub Action cache
-          # through vcpkg's x-gha binary source (see VCPKG_BINARY_SOURCES above).
-          path: |
-            ${{ env._VCPKG_ }}
-            !${{ env._VCPKG_ }}/buildtrees
-            !${{ env._VCPKG_ }}/packages
-            !${{ env._VCPKG_ }}/downloads
-            !${{ env._VCPKG_ }}/installed
-          # The key is composed in a way that it gets properly invalidated whenever a different version of vcpkg is being used.
-          key: |
-            vcpkg-${{ hashFiles( '.git/modules/vcpkg/HEAD' )}}
+          path: ${{ github.workspace }}/.vcpkg-binary-cache
+          key: vcpkg-bin-${{ runner.os }}-${{ steps.abi.outputs.compiler }}-${{ steps.abi.outputs.vcpkg }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ports/**') }}
+          restore-keys: |
+            vcpkg-bin-${{ runner.os }}-${{ steps.abi.outputs.compiler }}-
 
       - name: Expose the PostgreSQL server binaries
         # The integration suite has a container-free path (VOTE_BACKEND_NATIVE=1) that

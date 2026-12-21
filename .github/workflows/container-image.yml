@@ -36,11 +36,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Indicates the location of the vcpkg as a Git submodule of the project repository.
-  _VCPKG_: ${{ github.workspace }}/vcpkg
   # vcpkg's Binary Caching feature, backed by the GitHub Action cache. One cache
   # entry per package archive, all inside the repository's cache budget.
-  VCPKG_BINARY_SOURCES: ${{ github.ref == 'refs/heads/main' && 'clear;x-gha,readwrite' || 'clear;x-gha,read' }}
+  VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/.vcpkg-binary-cache,readwrite
 
 jobs:
   build-and-test:
@@ -53,27 +51,25 @@ jobs:
           submodules: true
           fetch-depth: 0
 
-      # Set env vars needed for vcpkg to leverage the GitHub Action cache as a
-      # storage for Binary Caching.
-      - uses: actions/github-script@v7
-        with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
       - uses: lukka/get-cmake@latest
 
-      - name: Restore vcpkg
+      - name: Compute vcpkg binary cache key parts
+        id: abi
+        run: |
+          # vcpkg's ABI hash depends on the compiler and the vcpkg scripts, so both
+          # belong in the key; otherwise a runner image update would leave a useless
+          # exact hit that is never re-saved.
+          cc_id="$(c++ --version | head -n1 | tr -c 'A-Za-z0-9.\n' '-')"
+          echo "compiler=${cc_id}" >> "$GITHUB_OUTPUT"
+          echo "vcpkg=$(git -C vcpkg rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore vcpkg binary packages
         uses: actions/cache@v4
         with:
-          path: |
-            ${{ env._VCPKG_ }}
-            !${{ env._VCPKG_ }}/buildtrees
-            !${{ env._VCPKG_ }}/packages
-            !${{ env._VCPKG_ }}/downloads
-            !${{ env._VCPKG_ }}/installed
-          key: |
-            vcpkg-${{ hashFiles( '.git/modules/vcpkg/HEAD' )}}
+          path: ${{ github.workspace }}/.vcpkg-binary-cache
+          key: vcpkg-bin-${{ runner.os }}-${{ steps.abi.outputs.compiler }}-${{ steps.abi.outputs.vcpkg }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ports/**') }}
+          restore-keys: |
+            vcpkg-bin-${{ runner.os }}-${{ steps.abi.outputs.compiler }}-
 
       # The integration test binary is what drives the deployment below, so the
       # project has to be built natively first. Only the test binary is used;
