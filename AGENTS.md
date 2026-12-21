@@ -155,7 +155,7 @@ Consequences worth knowing before editing either file:
   recompiling drogon inside the image, and it is what a future registry cache
   (`podman build --cache-to/--cache-from`) would restore. Moving a `COPY` of the
   sources into that stage undoes it.
-- `VCPKG_BINARY_SOURCES` is set to `x-gha,read` outside the default branch on
+- `VCPKG_BINARY_SOURCES` is set to `clear;files,${{ github.workspace }}/.vcpkg-binary-cache,readwrite` outside the default branch on
   purpose: a cache entry written by a `pull_request` run is scoped to
   `refs/pull/<n>/merge` and can never be restored by another run.
 
