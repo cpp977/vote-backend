@@ -46,21 +46,17 @@ RUN apt-get update && apt-get install -t trixie-backports -y --no-install-recomm
 
 WORKDIR /src
 
-# Install vcpkg from the checked-out submodule, so the image always resolves
-# exactly the dependency set that native and CI builds use (the gitlink), not
-# whatever vcpkg master happens to be at build time. The .containerignore keeps
-# the submodule's local caches (downloads/buildtrees/...) out of the build
-# context; the registry (ports/, versions/, scripts/) is what lands in the
-# image. A missing submodule fails loudly here instead of silently drifting.
-ARG VCPKG_ROOT=/src/vcpkg
-COPY vcpkg/ ${VCPKG_ROOT}/
-RUN test -x "${VCPKG_ROOT}/bootstrap-vcpkg.sh" \
-    || (echo "vcpkg submodule not initialised; run: git submodule update --init" >&2; exit 1)
-RUN "${VCPKG_ROOT}/bootstrap-vcpkg.sh"
-
-# Only the manifest and the overlay ports select the dependency set. Copying
-# anything else here would tie this (cacheable) stage to the project sources.
+# vcpkg resolves versions from git history at the "builtin-baseline" commit in
+# vcpkg.json, so the image needs a real clone containing that commit. A COPY of
+# the submodule is not enough: its .git is a pointer into the superproject.
+ENV VCPKG_ROOT=/src/vcpkg
 COPY vcpkg.json ./
+RUN git clone https://github.com/microsoft/vcpkg.git "${VCPKG_ROOT}" \
+ && baseline="$(sed -n 's/.*"builtin-baseline"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' vcpkg.json)" \
+ && test -n "$baseline" \
+ && git -C "${VCPKG_ROOT}" checkout "$baseline" \
+ && "${VCPKG_ROOT}/bootstrap-vcpkg.sh"
+
 COPY ports/ ./ports/
 
 # vcpkg installs the manifest dependencies into a directory of its own so that
