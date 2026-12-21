@@ -45,9 +45,9 @@ const std::set<std::string> kSortableColumns = {
     "id", "text", "category_id", "language", "min_age", "created_at"};
 
 // Serializes the nullable questions.category_id column. A question may be
-// filed without a category, in which case an administrator assigns one while
-// approving it; such a question reports `null` (the client renders that as
-// "Uncategorized") instead of a number.
+// filed without a category, in which case a question admin or super admin
+// assigns one while approving it; such a question reports `null` (the client
+// renders that as "Uncategorized") instead of a number.
 Json::Value categoryIdToJson(const drogon::orm::Field& field) {
   if (field.isNull()) {
     return Json::Value(Json::nullValue);
@@ -104,7 +104,7 @@ struct AnswerOptions {
 // dropped and duplicates are removed (the first occurrence wins).
 //
 // An empty list is a valid result: a question may be filed without answer
-// options, and an administrator completes them during approval.
+// options, and a question admin or super admin completes them during approval.
 AnswerOptions normalizeAnswerOptions(const Json::Value& value) {
   AnswerOptions out;
   if (!value.isArray()) {
@@ -1238,8 +1238,8 @@ void QuestionController::restSearchQuestions(
   // (i.e. non-age-protected) are returned. An anonymous caller has no known
   // age, so the most restrictive reasonable assumption (a newborn) is
   // applied. A client that explicitly sends a higher age is trusted to do so
-  // deliberately (e.g. an admin or test harness); the authenticated
-  // endpoint should be used for end-user browsing.
+  // deliberately (e.g. a question admin or super admin or test harness); the
+  // authenticated endpoint should be used for end-user browsing.
   if (!json.isMember("age")) {
     json["age"] = 0;
   }
@@ -2548,9 +2548,9 @@ void QuestionController::submitQuestion(
   }
   // --- Category (optional) --------------------------------------------------
   // Only the question text is mandatory. A submission may be filed without a
-  // category; an administrator assigns one while approving it. When a category
-  // is given it has to exist and be defined in the question's language, so the
-  // approved question can be listed with a category name.
+  // category; a question admin or super admin assigns one while approving it.
+  // When a category is given it has to exist and be defined in the question's
+  // language, so the approved question can be listed with a category name.
   std::optional<int64_t> categoryId;
   if ((*jsonPtr).isMember("category_id") &&
       !(*jsonPtr)["category_id"].isNull()) {
@@ -2591,8 +2591,8 @@ void QuestionController::submitQuestion(
   // Each option is either a plain string or an object carrying a non-empty
   // "text". They are normalized to a list of texts and persisted in the
   // answer_options table pointing at the newly created question. The list may
-  // be empty: a question may be filed without options, which an administrator
-  // completes during approval.
+  // be empty: a question may be filed without options, which a question admin
+  // or super admin completes during approval.
   std::vector<std::string> optionTexts;
   if ((*jsonPtr).isMember("answer_options") &&
       !(*jsonPtr)["answer_options"].isNull()) {
@@ -2757,8 +2757,9 @@ void QuestionController::submitQuestion(
 // --- Answer-option submission workflow --------------------------------------
 //
 // Mirrors the question submission workflow above: a user files a *pending*
-// submission, an admin approves (the option is appended to the question) or
-// rejects it. See DESIGN-answer-submission.md in the vote repository.
+// submission, a question admin or super admin approves (the option is appended
+// to the question) or rejects it. See DESIGN-answer-submission.md in the vote
+// repository.
 
 void QuestionController::submitAnswerOption(
     const HttpRequestPtr& req,

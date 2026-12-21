@@ -34,8 +34,9 @@ GlobalTestFixture::GlobalTestFixture() {
     run_ansible_playbook(playbook, roles_path);
     wait_for_http("127.0.0.1", 8848);
   }
-  // Login as the pre-seeded admin user (Admin / 12345678) for testing admin
-  // endpoints.
+  // Login as the pre-seeded super admin (Admin / 12345678). Besides the
+  // super-admin endpoints, this identity is used for ordinary authenticated
+  // requests whose tests depend on the Admin seed profile and answer history.
   access_token = login_only("127.0.0.1", 8848, "Admin", "12345678");
 }
 

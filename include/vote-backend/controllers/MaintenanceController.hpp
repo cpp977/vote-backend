@@ -11,7 +11,7 @@
  *                                announcement stays readable while the
  *                                deployment is gated.
  *
- *  Admin (AdminAuthFilter):
+ *  Super admin (SuperAdminAuthFilter):
  *    GET    /admin/maintenance        – upcoming and current windows
  *    POST   /admin/maintenance        – announce a window
  *    PATCH  /admin/maintenance/{1}    – correct a window
@@ -40,15 +40,15 @@ class MaintenanceController
   // Unrestricted endpoint reporting the announced window, if any.
   ADD_METHOD_TO(MaintenanceController::get_schedule, "/maintenance/schedule",
                 drogon::Get, drogon::Options);
-  // Admin-only maintenance window management.
+  // Super-admin-only maintenance window management.
   ADD_METHOD_TO(MaintenanceController::list_windows, "/admin/maintenance",
-                drogon::Get, drogon::Options, "AdminAuthFilter");
+                drogon::Get, drogon::Options, "SuperAdminAuthFilter");
   ADD_METHOD_TO(MaintenanceController::create_window, "/admin/maintenance",
-                drogon::Post, drogon::Options, "AdminAuthFilter");
+                drogon::Post, drogon::Options, "SuperAdminAuthFilter");
   ADD_METHOD_TO(MaintenanceController::update_window, "/admin/maintenance/{1}",
-                drogon::Patch, drogon::Options, "AdminAuthFilter");
+                drogon::Patch, drogon::Options, "SuperAdminAuthFilter");
   ADD_METHOD_TO(MaintenanceController::cancel_window, "/admin/maintenance/{1}",
-                drogon::Delete, drogon::Options, "AdminAuthFilter");
+                drogon::Delete, drogon::Options, "SuperAdminAuthFilter");
   METHOD_LIST_END
 
   void get_status(const HttpRequestPtr& req,

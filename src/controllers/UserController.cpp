@@ -3,9 +3,10 @@
  *  UserController.cpp
  *  Implementation of the user management controller.
  *
- *  Admin endpoints:
- *    GET  /admin/users          – list all users (id, username)
+ *  Super-admin endpoints:
+ *    GET  /admin/users          – list users (id, username, role, active state)
  *    GET  /admin/users/{1}      – get a specific user by ID
+ *    POST /admin/users/{1}/question-admin – promote to question admin
  *    POST /admin/users/{1}/inactive – set a user inactive
  *    POST /admin/users/{1}/active   – set a user active
  *
@@ -33,6 +34,7 @@
 #include <vector>
 
 #include "vote-backend/utils/ErrorResponse.hpp"
+#include "vote-backend/utils/UserRole.hpp"
 
 // Provided by CMake (see target_compile_definitions) from
 // project(vote-backend VERSION ...), so the reported version always matches the
@@ -53,8 +55,8 @@ void UserController::list_users(
       std::make_shared<std::function<void(const HttpResponsePtr&)>>(
           std::move(cb));
 
-  // Query to retrieve both user IDs and usernames
-  const std::string sql = "SELECT id, username FROM users ORDER BY username";
+  const std::string sql =
+      "SELECT id, username, role, is_active FROM users ORDER BY username";
 
   dbClient->execSqlAsync(
       sql,
@@ -66,6 +68,10 @@ void UserController::list_users(
             Json::Value userObj;
             userObj["id"] = row.at("id").as<std::string>();
             userObj["username"] = row.at("username").as<std::string>();
+            userObj["role"] = row.at("role").as<std::string>();
+            userObj["is_admin"] = vote_backend::utils::has_legacy_admin_flag(
+                row.at("role").as<std::string>());
+            userObj["is_active"] = row.at("is_active").as<bool>();
             arr.append(userObj);
           }
           (*callbackPtr)(HttpResponse::newHttpJsonResponse(arr));
@@ -90,7 +96,7 @@ void UserController::get_user_by_id(
   // Query to retrieve all user columns except password_hash for the given ID
   const std::string sql =
       "SELECT id, username, email, birth_year, gender, "
-      "nationality, region, created_at, updated_at, is_admin, is_active "
+      "nationality, region, created_at, updated_at, role, is_active "
       "FROM users WHERE id = $1 ORDER BY username";
 
   dbClient->execSqlAsync(
@@ -117,7 +123,9 @@ void UserController::get_user_by_id(
           }
           userObj["created_at"] = row.at("created_at").as<std::string>();
           userObj["updated_at"] = row.at("updated_at").as<std::string>();
-          userObj["is_admin"] = row.at("is_admin").as<bool>();
+          userObj["role"] = row.at("role").as<std::string>();
+          userObj["is_admin"] = vote_backend::utils::has_legacy_admin_flag(
+              row.at("role").as<std::string>());
           userObj["is_active"] = row.at("is_active").as<bool>();
 
           (cb)(HttpResponse::newHttpJsonResponse(userObj));
@@ -130,6 +138,58 @@ void UserController::get_user_by_id(
       [cb](const DrogonDbException& e) {
         LOG_ERROR << fmt::format("UserController::get_user_by_id DB error: {}",
                                  e.base().what());
+        send_db_internal_server_error(cb, e);
+      },
+      user_id);
+}
+
+void UserController::promote_to_question_admin(
+    const HttpRequestPtr& req, std::function<void(const HttpResponsePtr&)>&& cb,
+    const std::string& user_id) {
+  auto dbClient = app().getDbClient();
+
+  // This statement can only promote a regular user. In particular, there is
+  // no request-controlled role value and a super admin is never demoted.
+  const std::string sql =
+      "UPDATE users SET "
+      "role = CASE role WHEN 'user' THEN 'question_admin'::user_role "
+      "ELSE role END, "
+      "updated_at = CASE role WHEN 'user' THEN NOW() ELSE updated_at END "
+      "WHERE id = $1 RETURNING id, username, role";
+
+  dbClient->execSqlAsync(
+      sql,
+      [cb](const Result& r) {
+        try {
+          if (r.size() == 0) {
+            send_error(cb, "User not found", k404NotFound);
+            return;
+          }
+
+          const auto& row = r[0];
+          const std::string role = row.at("role").as<std::string>();
+          if (role == "super_admin") {
+            send_error(cb, "The super admin role cannot be changed here",
+                       k409Conflict);
+            return;
+          }
+
+          Json::Value respObj;
+          respObj["id"] = row.at("id").as<std::string>();
+          respObj["username"] = row.at("username").as<std::string>();
+          respObj["role"] = role;
+          respObj["message"] = "User has question admin role";
+          cb(HttpResponse::newHttpJsonResponse(respObj));
+        } catch (const std::exception& e) {
+          LOG_ERROR << fmt::format(
+              "UserController::promote_to_question_admin failed: {}", e.what());
+          send_internal_server_error(cb, e.what());
+        }
+      },
+      [cb](const DrogonDbException& e) {
+        LOG_ERROR << fmt::format(
+            "UserController::promote_to_question_admin DB error: {}",
+            e.base().what());
         send_db_internal_server_error(cb, e);
       },
       user_id);

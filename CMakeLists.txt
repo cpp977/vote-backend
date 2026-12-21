@@ -33,7 +33,7 @@ set(
     src/controllers/QuestionController.cpp
     src/controllers/UserController.cpp
     src/filters/JwtAuthFilter.cpp
-    src/filters/AdminAuthFilter.cpp
+    src/filters/RoleAuthFilter.cpp
     src/models/AnswerOptions.cpp
     src/models/Categories.cpp
     src/models/Languages.cpp
@@ -67,7 +67,7 @@ set(
     tests/users_model_test.cpp
     tests/jwt_service_test.cpp
     tests/jwt_auth_filter_test.cpp
-    tests/admin_auth_filter_test.cpp
+    tests/role_auth_filter_test.cpp
     tests/UserIdHash_test.cpp
     tests/BirthYearBucketer_test.cpp
     tests/Nationality_test.cpp

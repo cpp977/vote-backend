@@ -724,6 +724,11 @@ TEST_CASE("Admin only endpoint lists all usernames") {
     CHECK(resp.json_body[i]["id"].is_string());
     CHECK(resp.json_body[i]["username"].is_string());
     CHECK(!resp.json_body[i]["username"].empty());
+    CHECK(resp.json_body[i]["role"].is_string());
+    REQUIRE(resp.json_body[i]["is_admin"].is_boolean());
+    CHECK(resp.json_body[i]["is_admin"].get<bool>() ==
+          (resp.json_body[i]["role"].get<std::string>() == "super_admin"));
+    CHECK(resp.json_body[i]["is_active"].is_boolean());
   }
 }
 
@@ -735,7 +740,7 @@ TEST_CASE("Admin endpoint requires admin privileges") {
   auto resp =
       test_helpers::http_request("GET", "127.0.0.1", 8848, "/admin/users", "",
                                  "application/json", user_token);
-  // Should return 403 Forbidden as per AdminAuthFilter
+  // Should return 403 Forbidden as per role authorization filter
   CHECK(resp.status == 403);
   CHECK(resp.json_body.contains("error"));
 }
@@ -758,6 +763,11 @@ TEST_CASE("Admin endpoint returns usernames and IDs, no sensitive data") {
     CHECK(resp.json_body[i]["id"].is_string());
     CHECK(resp.json_body[i]["username"].is_string());
     CHECK(!resp.json_body[i]["username"].empty());
+    CHECK(resp.json_body[i]["role"].is_string());
+    REQUIRE(resp.json_body[i]["is_admin"].is_boolean());
+    CHECK(resp.json_body[i]["is_admin"].get<bool>() ==
+          (resp.json_body[i]["role"].get<std::string>() == "super_admin"));
+    CHECK(resp.json_body[i]["is_active"].is_boolean());
     // Verify that sensitive fields (email, password_hash, etc.) are not exposed
     CHECK_FALSE(resp.json_body[i].contains("email"));
     CHECK_FALSE(resp.json_body[i].contains("password_hash"));
@@ -783,8 +793,9 @@ TEST_CASE(
 
   // Verify all expected fields are present (including the new is_active field)
   std::vector<std::string> expected_fields = {
-      "id",          "username",   "email",      "birth_year", "gender",
-      "nationality", "created_at", "updated_at", "is_admin",   "is_active"};
+      "id",     "username",    "email",      "birth_year",
+      "gender", "nationality", "created_at", "updated_at",
+      "role",   "is_admin",    "is_active"};
   for (const auto& field : expected_fields) {
     CHECK(resp.json_body.contains(field));
   }
@@ -798,6 +809,7 @@ TEST_CASE(
   CHECK(resp.json_body["nationality"].is_string());
   CHECK(resp.json_body["created_at"].is_string());
   CHECK(resp.json_body["updated_at"].is_string());
+  CHECK(resp.json_body["role"].is_string());
   CHECK(resp.json_body["is_admin"].is_boolean());
   CHECK(resp.json_body["is_active"].is_boolean());
 
@@ -808,6 +820,7 @@ TEST_CASE(
   CHECK(resp.json_body["username"] == "Jim");
   CHECK(resp.json_body["email"] == "jim@example.com");
   CHECK(resp.json_body["gender"] == "m");
+  CHECK(resp.json_body["role"] == "user");
   CHECK(resp.json_body["is_admin"] == false);
 }
 
@@ -844,6 +857,7 @@ TEST_CASE("Admin endpoint gets regular user by ID returns complete data") {
   CHECK(resp.json_body.contains("nationality"));
   CHECK(resp.json_body.contains("created_at"));
   CHECK(resp.json_body.contains("updated_at"));
+  CHECK(resp.json_body.contains("role"));
   CHECK(resp.json_body.contains("is_admin"));
   CHECK(resp.json_body.contains("is_active"));
   CHECK_FALSE(resp.json_body.contains("password_hash"));
@@ -852,6 +866,7 @@ TEST_CASE("Admin endpoint gets regular user by ID returns complete data") {
   CHECK(resp.json_body["username"] == "Jim");
   CHECK(resp.json_body["email"] == "jim@example.com");
   CHECK(resp.json_body["gender"] == "m");
+  CHECK(resp.json_body["role"] == "user");
   CHECK(resp.json_body["is_admin"] == false);
 }
 
@@ -865,7 +880,7 @@ TEST_CASE("Admin endpoint requires admin privileges for single user access") {
   auto resp = test_helpers::http_request("GET", "127.0.0.1", 8848,
                                          "/admin/users/" + jimId, "",
                                          "application/json", user_token);
-  // Should return 403 Forbidden as per AdminAuthFilter
+  // Should return 403 Forbidden as per role authorization filter
   CHECK(resp.status == 403);
   CHECK(resp.json_body.contains("error"));
 }
@@ -947,7 +962,7 @@ TEST_CASE("Non-admin user cannot set user inactive") {
   auto resp = test_helpers::http_request(
       "POST", "127.0.0.1", 8848, "/admin/users/" + adminId + "/inactive", "",
       "application/json", user_token);
-  // Should return 403 Forbidden as per AdminAuthFilter
+  // Should return 403 Forbidden as per role authorization filter
   CHECK(resp.status == 403);
   CHECK(resp.json_body.contains("error"));
 }
@@ -963,10 +978,230 @@ TEST_CASE("Inactive user cannot set user active") {
   auto resp = test_helpers::http_request(
       "POST", "127.0.0.1", 8848, "/admin/users/" + adminId + "/active", "",
       "application/json", inactive_token);
-  // Should return 423 Locked due to AdminAuthFilter checking is_active
+  // Should return 423 Locked due to role authorization filter checking
+  // is_active
   CHECK(resp.status == 423);
   CHECK(resp.json_body.contains("error"));
   CHECK(resp.json_body["error"] == "User account is not active");
+}
+
+TEST_CASE("Legacy Android user JSON remains compatible") {
+  const struct {
+    const char* username;
+    const char* role;
+    bool legacy_admin;
+  } expectations[] = {{"Admin", "super_admin", true},
+                      {"QuestionAdmin", "question_admin", false},
+                      {"Jim", "user", false}};
+
+  for (const auto& expected : expectations) {
+    CAPTURE(expected.username);
+    auto token = test_helpers::login_only("127.0.0.1", 8848, expected.username,
+                                          "12345678");
+    auto me = test_helpers::http_request("GET", "127.0.0.1", 8848, "/me", "",
+                                         "application/json", token);
+    REQUIRE(me.status == 200);
+    CHECK(me.json_body["role"] == expected.role);
+    REQUIRE(me.json_body["is_admin"].is_boolean());
+    CHECK(me.json_body["is_admin"].get<bool>() == expected.legacy_admin);
+  }
+}
+
+TEST_CASE("Question admins cannot administer users or maintenance") {
+  auto question_token =
+      test_helpers::login_only("127.0.0.1", 8848, "QuestionAdmin", "12345678");
+  auto user_token =
+      test_helpers::login_only("127.0.0.1", 8848, "Jim", "12345678");
+  const std::string jim_id = test_helpers::get_userid("Jim");
+
+  auto list_users =
+      test_helpers::http_request("GET", "127.0.0.1", 8848, "/admin/users", "",
+                                 "application/json", question_token);
+  CHECK(list_users.status == 403);
+
+  auto get_user = test_helpers::http_request(
+      "GET", "127.0.0.1", 8848, "/admin/users/" + jim_id, "",
+      "application/json", question_token);
+  CHECK(get_user.status == 403);
+
+  auto deactivate = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848, "/admin/users/" + jim_id + "/inactive", "",
+      "application/json", question_token);
+  CHECK(deactivate.status == 403);
+
+  auto activate = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848, "/admin/users/" + jim_id + "/active", "",
+      "application/json", question_token);
+  CHECK(activate.status == 403);
+
+  auto maintenance =
+      test_helpers::http_request("GET", "127.0.0.1", 8848, "/admin/maintenance",
+                                 "", "application/json", question_token);
+  CHECK(maintenance.status == 403);
+
+  auto promote = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848, "/admin/users/" + jim_id + "/question-admin",
+      "", "application/json", question_token);
+  CHECK(promote.status == 403);
+
+  auto user_promote = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848, "/admin/users/" + jim_id + "/question-admin",
+      "", "application/json", user_token);
+  CHECK(user_promote.status == 403);
+}
+
+TEST_CASE("Super admin promotes a user to question admin only") {
+  const std::string username = "promotionuser";
+  auto old_token = test_helpers::authenticate("127.0.0.1", 8848, username,
+                                              "promotionuser@example.com");
+  const std::string user_id = test_helpers::get_userid(username);
+  const std::string super_token = global_fixture.access_token;
+  nlohmann::json login_body = {{"username", username},
+                               {"password", "password123"}};
+  auto old_login =
+      test_helpers::http_request("POST", "127.0.0.1", 8848, "/login",
+                                 login_body.dump(), "application/json");
+  REQUIRE(old_login.status == 200);
+  const std::string refresh_token =
+      old_login.json_body["refresh_token"].get<std::string>();
+
+  auto before = test_helpers::http_request("GET", "127.0.0.1", 8848,
+                                           "/admin/questions/submissions", "",
+                                           "application/json", old_token);
+  CHECK(before.status == 403);
+
+  auto promoted = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848, "/admin/users/" + user_id + "/question-admin",
+      "", "application/json", super_token);
+  CHECK(promoted.status == 200);
+  CHECK(promoted.json_body["id"] == user_id);
+  CHECK(promoted.json_body["username"] == username);
+  CHECK(promoted.json_body["role"] == "question_admin");
+
+  auto details = test_helpers::http_request("GET", "127.0.0.1", 8848,
+                                            "/admin/users/" + user_id, "",
+                                            "application/json", super_token);
+  CHECK(details.status == 200);
+  CHECK(details.json_body["role"] == "question_admin");
+  CHECK(details.json_body["is_admin"] == false);
+
+  // Authorization is a JWT snapshot: an already-issued token does not mutate.
+  auto stale = test_helpers::http_request("GET", "127.0.0.1", 8848,
+                                          "/admin/questions/submissions", "",
+                                          "application/json", old_token);
+  CHECK(stale.status == 403);
+
+  // Refresh reads the current database role rather than the old token snapshot.
+  nlohmann::json refresh_body = {{"refresh_token", refresh_token}};
+  auto refreshed =
+      test_helpers::http_request("POST", "127.0.0.1", 8848, "/refresh",
+                                 refresh_body.dump(), "application/json");
+  REQUIRE(refreshed.status == 200);
+  const std::string new_token =
+      refreshed.json_body["access_token"].get<std::string>();
+  auto after = test_helpers::http_request("GET", "127.0.0.1", 8848,
+                                          "/admin/questions/submissions", "",
+                                          "application/json", new_token);
+  CHECK(after.status == 200);
+
+  // Promotion does not implicitly grant super-admin privileges.
+  auto users =
+      test_helpers::http_request("GET", "127.0.0.1", 8848, "/admin/users", "",
+                                 "application/json", new_token);
+  CHECK(users.status == 403);
+
+  // Repeating the promotion is idempotent.
+  auto repeated = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848, "/admin/users/" + user_id + "/question-admin",
+      "", "application/json", super_token);
+  CHECK(repeated.status == 200);
+  CHECK(repeated.json_body["role"] == "question_admin");
+
+  auto missing = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848,
+      "/admin/users/00000000-0000-0000-0000-000000000000/question-admin", "",
+      "application/json", super_token);
+  CHECK(missing.status == 404);
+
+  // The narrow promotion route cannot demote or otherwise edit a super admin.
+  const std::string admin_id = test_helpers::get_userid("Admin");
+  auto super_target = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848, "/admin/users/" + admin_id + "/question-admin",
+      "", "application/json", super_token);
+  CHECK(super_target.status == 409);
+  auto admin_details = test_helpers::http_request(
+      "GET", "127.0.0.1", 8848, "/admin/users/" + admin_id, "",
+      "application/json", super_token);
+  CHECK(admin_details.status == 200);
+  CHECK(admin_details.json_body["role"] == "super_admin");
+  CHECK(admin_details.json_body["is_admin"] == true);
+}
+
+TEST_CASE("Refresh preserves the current inactive state") {
+  const std::string username = "refreshinactive";
+  test_helpers::authenticate("127.0.0.1", 8848, username,
+                             "refreshinactive@example.com");
+  const std::string user_id = test_helpers::get_userid(username);
+  nlohmann::json login_body = {{"username", username},
+                               {"password", "password123"}};
+  auto login =
+      test_helpers::http_request("POST", "127.0.0.1", 8848, "/login",
+                                 login_body.dump(), "application/json");
+  REQUIRE(login.status == 200);
+  const std::string refresh_token =
+      login.json_body["refresh_token"].get<std::string>();
+  const std::string super_token = global_fixture.access_token;
+
+  auto deactivated = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848, "/admin/users/" + user_id + "/inactive", "",
+      "application/json", super_token);
+  REQUIRE(deactivated.status == 200);
+
+  nlohmann::json refresh_body = {{"refresh_token", refresh_token}};
+  auto refreshed =
+      test_helpers::http_request("POST", "127.0.0.1", 8848, "/refresh",
+                                 refresh_body.dump(), "application/json");
+  REQUIRE(refreshed.status == 200);
+  const std::string inactive_token =
+      refreshed.json_body["access_token"].get<std::string>();
+  auto me = test_helpers::http_request("GET", "127.0.0.1", 8848, "/me", "",
+                                       "application/json", inactive_token);
+  CHECK(me.status == 423);
+
+  // Leave the shared fixture active for any later tests.
+  auto reactivated = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848, "/admin/users/" + user_id + "/active", "",
+      "application/json", super_token);
+  CHECK(reactivated.status == 200);
+}
+
+TEST_CASE("Registration cannot self-assign an administrative role") {
+  nlohmann::json body = {{"username", "selfadmin"},
+                         {"email", "selfadmin@example.com"},
+                         {"password", "password123"},
+                         {"role", "super_admin"},
+                         {"is_admin", true}};
+  auto registered = test_helpers::http_request(
+      "POST", "127.0.0.1", 8848, "/register", body.dump(), "application/json");
+  CHECK(registered.status == 201);
+  CHECK(registered.json_body["role"] == "user");
+  CHECK(registered.json_body["is_admin"] == false);
+
+  auto token =
+      test_helpers::login_only("127.0.0.1", 8848, "selfadmin", "password123");
+  auto me = test_helpers::http_request("GET", "127.0.0.1", 8848, "/me", "",
+                                       "application/json", token);
+  CHECK(me.status == 200);
+  CHECK(me.json_body["role"] == "user");
+  CHECK(me.json_body["is_admin"] == false);
+
+  auto users = test_helpers::http_request(
+      "GET", "127.0.0.1", 8848, "/admin/users", "", "application/json", token);
+  CHECK(users.status == 403);
+  auto questions = test_helpers::http_request("GET", "127.0.0.1", 8848,
+                                              "/admin/questions/submissions",
+                                              "", "application/json", token);
+  CHECK(questions.status == 403);
 }
 
 // ---------------------------------------------------------------------------
@@ -2315,7 +2550,7 @@ TEST_CASE("SubmissionWorkflow submit pending approve reject") {
   auto user_token =
       test_helpers::login_only("127.0.0.1", 8848, "Jim", "12345678");
   auto admin_token =
-      test_helpers::login_only("127.0.0.1", 8848, "Admin", "12345678");
+      test_helpers::login_only("127.0.0.1", 8848, "QuestionAdmin", "12345678");
 
   // 1. User submits a new question together with its answer options -> 201,
   // stored as 'pending', and the answer options are returned with it.
@@ -2384,7 +2619,7 @@ TEST_CASE("SubmissionWorkflow submit pending approve reject") {
   }
   CHECK(in_queue);
 
-  // 6. A regular user cannot approve (403 from AdminAuthFilter).
+  // 6. A regular user cannot approve (403 from role authorization filter).
   auto bad_approve = test_helpers::http_request(
       "POST", "127.0.0.1", 8848,
       "/admin/questions/" + std::to_string(new_id) + "/approve", "",
@@ -3109,15 +3344,16 @@ TEST_CASE(
 // Administrators reviewing a submission need to see the submitted answer
 // options even when the question is still pending and therefore hidden from the
 // public /questions/{id}/answers endpoint. The admin endpoint sits behind
-// AdminAuthFilter and returns the options for any existing question regardless
-// of submission status; it 404s only when the question itself does not exist.
+// role authorization filter and returns the options for any existing question
+// regardless of submission status; it 404s only when the question itself does
+// not exist.
 // ---------------------------------------------------------------------------
 
 TEST_CASE("AdminGetAnswerOptions returns options for a pending submission") {
   auto user_token =
       test_helpers::login_only("127.0.0.1", 8848, "Jim", "12345678");
   auto admin_token =
-      test_helpers::login_only("127.0.0.1", 8848, "Admin", "12345678");
+      test_helpers::login_only("127.0.0.1", 8848, "QuestionAdmin", "12345678");
 
   // A regular user submits a pending question together with its answer options.
   nlohmann::json body = {{"text", "Should public transport be free?"},
@@ -3186,7 +3422,7 @@ TEST_CASE(
 }
 
 TEST_CASE("AdminGetAnswerOptions rejects non-admin users with 403") {
-  // A regular (non-admin) user must be blocked by AdminAuthFilter.
+  // A regular (non-admin) user must be blocked by role authorization filter.
   auto other_token = test_helpers::authenticate(
       "127.0.0.1", 8848, "admin_opts_other", "admin_opts_other@example.com",
       "password123", 1990, "m", "US");
@@ -3199,7 +3435,7 @@ TEST_CASE("AdminGetAnswerOptions rejects non-admin users with 403") {
 }
 
 TEST_CASE("AdminGetAnswerOptions requires authentication (401)") {
-  // No bearer token at all -> 401 from AdminAuthFilter.
+  // No bearer token at all -> 401 from role authorization filter.
   auto resp = test_helpers::http_request("GET", "127.0.0.1", 8848,
                                          "/admin/questions/1/answers");
   CHECK(resp.status == 401);
@@ -3223,14 +3459,14 @@ TEST_CASE("AdminGetAnswerOptions returns 404 for a non-existent question") {
 // (answer options, user answers, anonymous answer tracking) via ON DELETE
 // CASCADE. It returns the deleted question's id, text and submission_status
 // with HTTP 200, 404 when the question does not exist, and is gated by
-// AdminAuthFilter (401 for missing tokens, 403 for non-admins).
+// role authorization filter (401 for missing tokens, 403 for non-admins).
 // ---------------------------------------------------------------------------
 
 TEST_CASE("AdminDeleteQuestion removes a pending submission and its options") {
   auto user_token =
       test_helpers::login_only("127.0.0.1", 8848, "Jim", "12345678");
   auto admin_token =
-      test_helpers::login_only("127.0.0.1", 8848, "Admin", "12345678");
+      test_helpers::login_only("127.0.0.1", 8848, "QuestionAdmin", "12345678");
 
   // Create a pending submission with answer options.
   nlohmann::json body = {{"text", "Should socks be worn with sandals?"},
@@ -3368,16 +3604,16 @@ TEST_CASE("AdminDeleteQuestion requires authentication (401)") {
 //
 // Changes the `text` column of an existing question. The request body must be
 // a JSON object containing a non-empty "text" field. Protected by
-// AdminAuthFilter (401 / 403), returns 404 for unknown questions and 400 for
-// invalid or missing bodies. Answer options and other dependent rows are left
-// untouched.
+// role authorization filter (401 / 403), returns 404 for unknown questions and
+// 400 for invalid or missing bodies. Answer options and other dependent rows
+// are left untouched.
 // ---------------------------------------------------------------------------
 
 TEST_CASE("AdminChangeQuestionText updates text of a pending submission") {
   auto user_token =
       test_helpers::login_only("127.0.0.1", 8848, "Jim", "12345678");
   auto admin_token =
-      test_helpers::login_only("127.0.0.1", 8848, "Admin", "12345678");
+      test_helpers::login_only("127.0.0.1", 8848, "QuestionAdmin", "12345678");
 
   // Create a pending submission.
   nlohmann::json body = {{"text", "Original text for change test"},
@@ -3581,7 +3817,8 @@ TEST_CASE("InactiveUser cannot access admin users list (403 status)") {
   auto inactive_token =
       test_helpers::login_only("127.0.0.1", 8848, "InactiveUser", "12345678");
 
-  // This should return 423 Locked due to AdminAuthFilter checking is_active
+  // This should return 423 Locked due to role authorization filter checking
+  // is_active
   auto resp =
       test_helpers::http_request("GET", "127.0.0.1", 8848, "/admin/users", "",
                                  "application/json", inactive_token);
@@ -4205,7 +4442,7 @@ TEST_CASE("AnswerSubmission submit pending approve makes option votable") {
   auto user_token = test_helpers::authenticate("127.0.0.1", 8848, "answeruser1",
                                                "answeruser1@example.com");
   auto admin_token =
-      test_helpers::login_only("127.0.0.1", 8848, "Admin", "12345678");
+      test_helpers::login_only("127.0.0.1", 8848, "QuestionAdmin", "12345678");
 
   // 1. User proposes a new option for approved question 3 -> 201, pending,
   //    the text is trimmed.
@@ -4248,7 +4485,7 @@ TEST_CASE("AnswerSubmission submit pending approve makes option votable") {
   }
   CHECK(in_queue);
 
-  // 4. A regular user cannot approve (403 from AdminAuthFilter).
+  // 4. A regular user cannot approve (403 from role authorization filter).
   auto bad_approve = test_helpers::http_request(
       "POST", "127.0.0.1", 8848,
       "/admin/answer-submissions/" + std::to_string(sub_id) + "/approve", "",
@@ -4440,7 +4677,7 @@ TEST_CASE("AnswerSubmission reject keeps the option out; re-review is 409") {
   auto user_token = test_helpers::authenticate("127.0.0.1", 8848, "answeruser6",
                                                "answeruser6@example.com");
   auto admin_token =
-      test_helpers::login_only("127.0.0.1", 8848, "Admin", "12345678");
+      test_helpers::login_only("127.0.0.1", 8848, "QuestionAdmin", "12345678");
 
   // Submit a proposal...
   nlohmann::json body = {{"text", "Maybe"}};

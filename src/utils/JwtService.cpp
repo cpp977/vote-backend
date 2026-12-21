@@ -16,6 +16,8 @@
 #include <random>
 #include <stdexcept>
 
+#include "vote-backend/utils/UserRole.hpp"
+
 using namespace vote_backend::utils;
 
 namespace vote_backend::utils {
@@ -92,8 +94,12 @@ JwtService::JwtService(const std::string& secret, int access_expiry_minutes,
 
 std::string JwtService::generate_access_token(const std::string& user_id,
                                               const std::string& username,
-                                              bool is_admin,
+                                              std::string role,
                                               bool is_active) const {
+  if (!is_valid_user_role(role)) {
+    throw std::invalid_argument("Invalid user role: " + role);
+  }
+
   auto now = std::chrono::system_clock::now();
   auto exp = now + std::chrono::minutes(access_expiry_minutes_);
   LOG_INFO << fmt::format(
@@ -110,7 +116,9 @@ std::string JwtService::generate_access_token(const std::string& user_id,
           .set_expires_at(exp)
           .set_payload_claim("username", jwt::claim(username))
           .set_payload_claim("type", jwt::claim(std::string("access")))
-          .set_payload_claim("is_admin", jwt::claim(Json::Value(is_admin)))
+          .set_payload_claim("role", jwt::claim(role))
+          .set_payload_claim(
+              "is_admin", jwt::claim(Json::Value(has_legacy_admin_flag(role))))
           .set_payload_claim("is_active", jwt::claim(Json::Value(is_active)))
           .set_id(generate_jti())
           .sign(jwt::algorithm::hs256{secret_});

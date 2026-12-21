@@ -40,6 +40,7 @@
 #include "vote-backend/utils/JwtService.hpp"
 #include "vote-backend/utils/Nationality.hpp"
 #include "vote-backend/utils/Region.hpp"
+#include "vote-backend/utils/UserRole.hpp"
 
 using namespace drogon;
 using namespace drogon_model::vote;
@@ -418,7 +419,7 @@ void AuthController::register_user(
         }
         sql += ") VALUES (" + placeholders +
                ") RETURNING id, username, email, birth_year, gender, "
-               "nationality, region, created_at";
+               "nationality, region, role, created_at";
 
         auto binder = *db << std::move(sql);
         binder << username << email << pw_hash;
@@ -456,6 +457,9 @@ void AuthController::register_user(
           if (!row["region"].isNull()) {
             user["region"] = row["region"].as<std::string>();
           }
+          user["role"] = row["role"].as<std::string>();
+          user["is_admin"] = vote_backend::utils::has_legacy_admin_flag(
+              row["role"].as<std::string>());
           user["created_at"] = row["created_at"].as<std::string>();
           auto resp = HttpResponse::newHttpJsonResponse(user);
           resp->setStatusCode(k201Created);
@@ -492,7 +496,7 @@ void AuthController::login(const HttpRequestPtr& req,
   auto db = app().getDbClient();
 
   db->execSqlAsync(
-      "SELECT id, username, email, password_hash, is_admin, is_active FROM "
+      "SELECT id, username, email, password_hash, role, is_active FROM "
       "users WHERE "
       "username = $1",
       [cb, db, password](const drogon::orm::Result& r) {
@@ -511,13 +515,13 @@ void AuthController::login(const HttpRequestPtr& req,
 
         std::string user_id = row["id"].as<std::string>();
         std::string uname = row["username"].as<std::string>();
-        bool is_admin = row["is_admin"].as<bool>();
+        std::string role = row["role"].as<std::string>();
         bool is_active = row["is_active"].as<bool>();
 
         // Generate tokens
         auto jwt_svc = vote_backend::utils::make_jwt_service();
         std::string access_token =
-            jwt_svc.generate_access_token(user_id, uname, is_admin, is_active);
+            jwt_svc.generate_access_token(user_id, uname, role, is_active);
         std::string refresh_token = jwt_svc.generate_refresh_token(user_id);
 
         // Store refresh token hash in DB
@@ -597,7 +601,7 @@ void AuthController::me(const HttpRequestPtr& req,
 
   db->execSqlAsync(
       "SELECT id, username, email, birth_year, gender, nationality, region, "
-      "created_at, is_admin FROM users WHERE id = $1",
+      "created_at, role FROM users WHERE id = $1",
       [cb](const drogon::orm::Result& r) {
         if (r.size() == 0) {
           send_error(cb, "User not found", k404NotFound);
@@ -622,7 +626,9 @@ void AuthController::me(const HttpRequestPtr& req,
         if (!row["region"].isNull()) {
           user["region"] = row["region"].as<std::string>();
         }
-        user["is_admin"] = row["is_admin"].as<bool>();
+        user["role"] = row["role"].as<std::string>();
+        user["is_admin"] = vote_backend::utils::has_legacy_admin_flag(
+            row["role"].as<std::string>());
         user["created_at"] = row["created_at"].as<std::string>();
 
         auto resp = HttpResponse::newHttpJsonResponse(user);
@@ -842,7 +848,7 @@ void AuthController::update_me(
         }
         sql += "updated_at = NOW() WHERE id = " + placeholder() +
                " RETURNING id, username, email, birth_year, gender, "
-               "nationality, region, created_at, updated_at, is_admin";
+               "nationality, region, created_at, updated_at, role";
 
         auto binder = *db << std::move(sql);
         if (has_email) {
@@ -885,7 +891,9 @@ void AuthController::update_me(
           if (!row["region"].isNull()) {
             user["region"] = row["region"].as<std::string>();
           }
-          user["is_admin"] = row["is_admin"].as<bool>();
+          user["role"] = row["role"].as<std::string>();
+          user["is_admin"] = vote_backend::utils::has_legacy_admin_flag(
+              row["role"].as<std::string>());
           user["created_at"] = row["created_at"].as<std::string>();
           user["updated_at"] = row["updated_at"].as<std::string>();
 
@@ -979,7 +987,7 @@ void AuthController::refresh(const HttpRequestPtr& req,
             [cb, db, user_id, jwt_svc](const drogon::orm::Result&) {
               // Fetch username for the new access token
               db->execSqlAsync(
-                  "SELECT username, is_admin FROM users WHERE id = $1",
+                  "SELECT username, role, is_active FROM users WHERE id = $1",
                   [cb, db, user_id, jwt_svc](const drogon::orm::Result& r2) {
                     if (r2.size() == 0) {
                       send_error(cb, "User not found", k401Unauthorized);
@@ -987,12 +995,12 @@ void AuthController::refresh(const HttpRequestPtr& req,
                     }
 
                     std::string username = r2[0]["username"].as<std::string>();
-                    bool is_admin = r2[0]["is_admin"].as<bool>();
+                    std::string role = r2[0]["role"].as<std::string>();
+                    bool is_active = r2[0]["is_active"].as<bool>();
 
                     // Generate new token pair
                     std::string new_access = jwt_svc.generate_access_token(
-                        user_id, username, is_admin,
-                        true);  // Always true for refresh token generation
+                        user_id, username, role, is_active);
                     std::string new_refresh =
                         jwt_svc.generate_refresh_token(user_id);
                     std::string new_hash = sha256_hex(new_refresh);

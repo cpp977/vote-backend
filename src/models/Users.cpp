@@ -10,6 +10,8 @@
 
 #include <string>
 
+#include "vote-backend/utils/UserRole.hpp"
+
 using namespace drogon;
 using namespace drogon::orm;
 using namespace drogon_model::vote;
@@ -23,7 +25,7 @@ const std::string Users::Cols::_gender = "\"gender\"";
 const std::string Users::Cols::_nationality = "\"nationality\"";
 const std::string Users::Cols::_created_at = "\"created_at\"";
 const std::string Users::Cols::_updated_at = "\"updated_at\"";
-const std::string Users::Cols::_is_admin = "\"is_admin\"";
+const std::string Users::Cols::_role = "\"role\"";
 const std::string Users::primaryKeyName = "id";
 const bool Users::hasPrimaryKey = true;
 const std::string Users::tableName = "\"users\"";
@@ -38,7 +40,7 @@ const std::vector<typename Users::MetaData> Users::metaData_ = {
     {"nationality", "std::string", "character varying", 100, 0, 0, 0},
     {"created_at", "::trantor::Date", "timestamp with time zone", 0, 0, 0, 1},
     {"updated_at", "::trantor::Date", "timestamp with time zone", 0, 0, 0, 1},
-    {"is_admin", "bool", "boolean", 1, 0, 0, 1}};
+    {"role", "std::string", "user_role", 0, 0, 0, 1}};
 const std::string& Users::getColumnName(size_t index) noexcept(false) {
   assert(index < metaData_.size());
   return metaData_[index].colName_;
@@ -108,8 +110,8 @@ Users::Users(const Row& r, const ssize_t indexOffset) noexcept {
             std::make_shared<::trantor::Date>(t * 1000000 + decimalNum);
       }
     }
-    if (!r["is_admin"].isNull()) {
-      isAdmin_ = std::make_shared<bool>(r["is_admin"].as<bool>());
+    if (!r["role"].isNull()) {
+      role_ = std::make_shared<std::string>(r["role"].as<std::string>());
     }
   } else {
     size_t offset = (size_t)indexOffset;
@@ -188,7 +190,7 @@ Users::Users(const Row& r, const ssize_t indexOffset) noexcept {
     }
     index = offset + 9;
     if (!r[index].isNull()) {
-      isAdmin_ = std::make_shared<bool>(r[index].as<bool>());
+      role_ = std::make_shared<std::string>(r[index].as<std::string>());
     }
   }
 }
@@ -282,10 +284,10 @@ Users::Users(const Json::Value& pJson) noexcept(false) {
       }
     }
   }
-  if (pJson.isMember("is_admin")) {
+  if (pJson.isMember("role")) {
     dirtyFlag_[9] = true;
-    if (!pJson["is_admin"].isNull()) {
-      isAdmin_ = std::make_shared<bool>(pJson["is_admin"].asBool());
+    if (!pJson["role"].isNull()) {
+      role_ = std::make_shared<std::string>(pJson["role"].asString());
     }
   }
 }
@@ -379,10 +381,10 @@ void Users::updateByJson(const Json::Value& pJson) noexcept(false) {
       }
     }
   }
-  if (pJson.isMember("is_admin")) {
+  if (pJson.isMember("role")) {
     dirtyFlag_[9] = true;
-    if (!pJson["is_admin"].isNull()) {
-      isAdmin_ = std::make_shared<bool>(pJson["is_admin"].asBool());
+    if (!pJson["role"].isNull()) {
+      role_ = std::make_shared<std::string>(pJson["role"].asString());
     }
   }
 }
@@ -528,20 +530,20 @@ void Users::setUpdatedAt(const ::trantor::Date& pUpdatedAt) noexcept {
   dirtyFlag_[8] = true;
 }
 
-const bool& Users::getValueOfIsAdmin() const noexcept {
-  static const bool defaultValue = bool();
-  if (isAdmin_) return *isAdmin_;
+const std::string& Users::getValueOfRole() const noexcept {
+  static const std::string defaultValue = std::string();
+  if (role_) return *role_;
   return defaultValue;
 }
-const std::shared_ptr<bool>& Users::getIsAdmin() const noexcept {
-  return isAdmin_;
+const std::shared_ptr<std::string>& Users::getRole() const noexcept {
+  return role_;
 }
-void Users::setIsAdmin(const bool& pIsAdmin) noexcept {
-  isAdmin_ = std::make_shared<bool>(pIsAdmin);
+void Users::setRole(const std::string& pRole) noexcept {
+  role_ = std::make_shared<std::string>(pRole);
   dirtyFlag_[9] = true;
 }
-void Users::setIsAdmin(bool&& pIsAdmin) noexcept {
-  isAdmin_ = std::make_shared<bool>(std::move(pIsAdmin));
+void Users::setRole(std::string&& pRole) noexcept {
+  role_ = std::make_shared<std::string>(std::move(pRole));
   dirtyFlag_[9] = true;
 }
 
@@ -612,8 +614,8 @@ void Users::outputArgs(drogon::orm::internal::SqlBinder& binder) const {
     }
   }
   if (dirtyFlag_[9]) {
-    if (getIsAdmin()) {
-      binder << getValueOfIsAdmin();
+    if (getRole()) {
+      binder << getValueOfRole();
     } else {
       binder << nullptr;
     }
@@ -710,8 +712,8 @@ void Users::updateArgs(drogon::orm::internal::SqlBinder& binder) const {
     }
   }
   if (dirtyFlag_[9]) {
-    if (getIsAdmin()) {
-      binder << getValueOfIsAdmin();
+    if (getRole()) {
+      binder << getValueOfRole();
     } else {
       binder << nullptr;
     }
@@ -761,9 +763,12 @@ Json::Value Users::toJson() const {
   } else {
     ret["updated_at"] = Json::Value();
   }
-  if (getIsAdmin()) {
-    ret["is_admin"] = getValueOfIsAdmin();
+  if (getRole()) {
+    ret["role"] = getValueOfRole();
+    ret["is_admin"] =
+        vote_backend::utils::has_legacy_admin_flag(getValueOfRole());
   } else {
+    ret["role"] = Json::Value();
     ret["is_admin"] = Json::Value();
   }
   return ret;
@@ -809,9 +814,8 @@ bool Users::validateJsonForCreation(const Json::Value& pJson,
     if (!validJsonOfField(6, "nationality", pJson["nationality"], err, true))
       return false;
   }
-  if (pJson.isMember("is_admin")) {
-    if (!validJsonOfField(9, "is_admin", pJson["is_admin"], err, true))
-      return false;
+  if (pJson.isMember("role")) {
+    if (!validJsonOfField(9, "role", pJson["role"], err, true)) return false;
   }
   return true;
 }
@@ -846,9 +850,8 @@ bool Users::validateJsonForUpdate(const Json::Value& pJson, std::string& err) {
     if (!validJsonOfField(6, "nationality", pJson["nationality"], err, false))
       return false;
   }
-  if (pJson.isMember("is_admin")) {
-    if (!validJsonOfField(9, "is_admin", pJson["is_admin"], err, false))
-      return false;
+  if (pJson.isMember("role")) {
+    if (!validJsonOfField(9, "role", pJson["role"], err, false)) return false;
   }
   return true;
 }
@@ -937,11 +940,15 @@ bool Users::validJsonOfField(size_t index, const std::string& fieldName,
       break;
     case 9:
       if (pJson.isNull()) {
-        // Optional field
-        return true;
+        err = "The " + fieldName + " column cannot be null";
+        return false;
       }
-      if (!pJson.isBool()) {
+      if (!pJson.isString()) {
         err = "Type error in the " + fieldName + " field";
+        return false;
+      }
+      if (!vote_backend::utils::is_valid_user_role(pJson.asString())) {
+        err = "role must be one of 'user', 'question_admin', 'super_admin'";
         return false;
       }
       break;

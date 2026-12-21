@@ -7,7 +7,7 @@
  *    GET /maintenance/status    – bare JSON boolean, true while gated
  *    GET /maintenance/schedule  – current or next announced window, or null
  *
- *  Admin:
+ *  Super admin:
  *    GET    /admin/maintenance      – upcoming and current windows
  *    POST   /admin/maintenance      – announce a window
  *    PATCH  /admin/maintenance/{1}  – correct a window
@@ -87,8 +87,8 @@ void send_window_db_error(const std::function<void(const HttpResponsePtr&)>& cb,
   send_db_internal_server_error(cb, e);
 }
 
-/// Identity of the admin performing the change, as inserted by
-/// AdminAuthFilter. Empty when the attribute is missing, which the schema
+/// Identity of the super admin performing the change, as inserted by
+/// SuperAdminAuthFilter. Empty when the attribute is missing, which the schema
 /// tolerates (created_by is nullable).
 std::string admin_user_id(const HttpRequestPtr& req) {
   // get() returns a default-constructed value when the attribute is absent,
@@ -177,7 +177,7 @@ void MaintenanceController::list_windows(
           std::move(cb));
 
   // Upcoming and current windows by default; ?include_past=true adds the
-  // history an administrator needs to see what was announced before.
+  // history a super admin needs to see what was announced before.
   const bool include_past = req->getParameter("include_past") == "true";
   const std::string sql = fmt::format(
       "SELECT {} FROM maintenance_windows "
@@ -225,7 +225,7 @@ void MaintenanceController::create_window(
   const std::string created_by = admin_user_id(req);
 
   // Announcements must not overlap: two banners for the same period is a
-  // configuration mistake, and the window an admin meant to change is
+  // configuration mistake, and the window a super admin meant to change is
   // corrected with PATCH instead. The database cannot express this cheaply,
   // so the check is a query inside the same transaction as the insert.
   //
@@ -333,7 +333,7 @@ void MaintenanceController::cancel_window(
       std::make_shared<std::function<void(const HttpResponsePtr&)>>(
           std::move(cb));
 
-  // Soft cancel: the row stays so an administrator can still see what was
+  // Soft cancel: the row stays so a super admin can still see what was
   // announced and withdrawn.
   const std::string sql =
       "UPDATE maintenance_windows SET cancelled_at = NOW(), "

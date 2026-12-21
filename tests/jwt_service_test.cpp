@@ -3,6 +3,7 @@
 #include <jwt-cpp/traits/open-source-parsers-jsoncpp/defaults.h>
 
 #include <chrono>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -53,6 +54,29 @@ TEST_SUITE("JwtService Tests") {
     CHECK(claims["username"].asString() == username);
     CHECK(claims["iss"].asString() == "vote-backend");
     CHECK(claims["type"].asString() == "access");
+    CHECK(claims["role"].asString() == "user");
+    REQUIRE(claims["is_admin"].isBool());
+    CHECK_FALSE(claims["is_admin"].asBool());
+  }
+
+  TEST_CASE_FIXTURE(JwtServiceFixture,
+                    "Access token carries the assigned administrative role") {
+    auto question_token = service.generate_access_token(
+        kTestUserId, "question_admin", "question_admin");
+    auto super_token =
+        service.generate_access_token(kTestUserId, "root", "super_admin");
+
+    auto question_claims = service.verify_token(question_token);
+    auto super_claims = service.verify_token(super_token);
+    CHECK(question_claims["role"].asString() == "question_admin");
+    CHECK(super_claims["role"].asString() == "super_admin");
+    REQUIRE(question_claims["is_admin"].isBool());
+    REQUIRE(super_claims["is_admin"].isBool());
+    CHECK_FALSE(question_claims["is_admin"].asBool());
+    CHECK(super_claims["is_admin"].asBool());
+    CHECK_THROWS_AS(
+        service.generate_access_token(kTestUserId, "invalid", "root"),
+        std::invalid_argument);
   }
 
   TEST_CASE_FIXTURE(JwtServiceFixture,

@@ -36,15 +36,18 @@ public:
      * @brief Generate a short-lived access token.
      * @param user_id The user's database ID (UUID string).
      * @param username The user's username.
-     * @param is_admin Whether the user has admin privileges. Embedded as the
-     *                 `is_admin` claim so the AdminAuthFilter can enforce it.
+     * @param role The user's role: `user`, `question_admin`, or
+     *             `super_admin`. Embedded as the `role` claim for the role
+     *             authorization filters. A legacy `is_admin` claim is also
+     *             emitted for deployed Android clients and is true only for
+     *             `super_admin`.
      * @param is_active Whether the user account is active. Embedded as the
-     *                  `is_active` claim so the JwtAuthFilter can enforce it.
+     *                  `is_active` claim so the auth filters can enforce it.
      * @return The encoded JWT string.
      */
     std::string generate_access_token(const std::string& user_id,
                                       const std::string& username,
-                                      bool is_admin = false,
+                                      std::string role = "user",
                                       bool is_active = true) const;
 
     /**

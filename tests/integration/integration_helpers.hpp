@@ -610,7 +610,7 @@ extern GlobalTestFixture global_fixture;
 // ---------------------------------------------------------------------------
 namespace test_helpers {
 inline std::string get_userid(const std::string& username) {
-  // Query the admin list endpoint using the global fixture's access token.
+  // Query the user list with the global fixture's super-admin access token.
   auto resp = http_request("GET", "127.0.0.1", 8848, "/admin/users", "",
                            "application/json", global_fixture.access_token);
   if (resp.status != 200 || !resp.json_body.is_array()) {

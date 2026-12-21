@@ -401,6 +401,10 @@ migrations/
   000001_init.up.sql        / .down.sql    core schema (questions, answers, votes)
   000002_auth.up.sql        / .down.sql    users, tokens, countries reference data
   000005_regions.up.sql     / .down.sql    ISO 3166-2 reference data
+  000006_optional_question_category.up.sql / .down.sql  nullable submission category
+  000007_answer_submissions.up.sql / .down.sql          answer-option review workflow
+  000008_maintenance_windows.up.sql / .down.sql         maintenance announcements
+  000009_user_roles.up.sql  / .down.sql    user/question_admin/super_admin roles
 seed/
   seed_data.sql                            demo categories/questions
   test_data.sql                            users and votes the tests log in with
@@ -422,7 +426,12 @@ seed/
    rollback of a live deployment is a `pg_dump` restore, not `migrate down`.
 3. Make migrations **expand/contract** so the currently running binary keeps
    working: add the nullable column first, backfill, drop the old one in a later
-   migration.
+   migration. Migration `000009_user_roles` is the expand phase for `role`: it
+   backfills existing admins as `super_admin` but deliberately retains the
+   deprecated `is_admin` column. Drop that column only in a later contract
+   migration after every supported binary has stopped reading it. Database
+   cleanup is separate from the ongoing legacy Android JWT/JSON compatibility
+   described below; do not conflate the two removal decisions.
 4. New migrations are numbered sequentially:
    `migrate create -seq -ext sql -dir migrations add_<thing>`. Zero-padded
    prefixes keep a plain sort equal to the version order.
@@ -507,12 +516,55 @@ run recorded.
 
 A fresh persistent deployment ends up with an empty database and no users: the
 fixtures are not loaded there. Create the first account through
-`POST /register`, then promote it:
+`POST /register`, then make it a super admin by direct database query:
 
 ```sh
 podman exec drogon-postgres psql -U postgres -d vote \
-  -c "UPDATE users SET is_admin = TRUE WHERE username = '<name>'"
+  -c "UPDATE users SET role = 'super_admin' WHERE username = '<name>'"
 ```
+
+### User roles
+
+`users.role` is a `user_role` enum with three values:
+
+- **`user`**: ordinary registration, profile, submission, and voting access.
+  Registration always creates this role; clients cannot self-assign a role.
+- **`question_admin`**: question-related administration only: question and
+  answer-submission review/approval/rejection, question text changes, answer
+  inspection, and question deletion under `/admin/questions/*` and
+  `/admin/answer-submissions/*`.
+- **`super_admin`**: inherits question-admin permissions and additionally sees
+  users, activates/deactivates users, announces/cancels maintenance windows,
+  and promotes users to question admin.
+
+A super admin promotes a regular user with
+`POST /admin/users/{id}/question-admin` (no body). The operation is idempotent
+for a question admin, returns 404 for an unknown user, and returns 409 instead
+of modifying a super admin. There is no generic role-edit endpoint and **no
+HTTP endpoint that can create a super admin**; only direct SQL can do that.
+
+Access tokens carry a `role` snapshot. After promotion or activation changes,
+the user must log in again or refresh; `/refresh` reads the current role and
+`is_active` from the database. Already-issued access tokens do not change until
+they expire. See `API_DOCUMENTATION.md` for the complete endpoint matrix.
+
+### Legacy Android compatibility
+
+Android app updates cannot be scheduled as a flag day, so legacy and role-aware
+clients are supported concurrently:
+
+- Access tokens contain both `role` and `is_admin`. The legacy flag is true only
+  for `super_admin`, never for `question_admin`; an older backend must never
+  interpret a question-admin token as full admin.
+- Role filters accept a token with no `role` claim and `is_admin: true` as a
+  legacy `super_admin` snapshot. A present `role` claim always wins over a
+  conflicting legacy flag.
+- Registration, `/me`, profile-update, user-list, and user-detail JSON carry
+  `is_admin` alongside `role`. Refresh issues dual-claim tokens, allowing an
+  older app to continue after its access token expires.
+- This compatibility is ongoing, not a scheduled deprecation window. Removing
+  it requires a separate client-support policy; do not remove it merely because
+  the database's old `is_admin` column is eventually dropped.
 
 ## Database
 

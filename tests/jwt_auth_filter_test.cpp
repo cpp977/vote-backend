@@ -310,7 +310,7 @@ TEST_SUITE("JwtAuthFilter Tests") {
                             std::chrono::minutes(15))
             .set_payload_claim("username", jwt::claim(std::string("testuser")))
             .set_payload_claim("type", jwt::claim(std::string("access")))
-            .set_payload_claim("is_admin", jwt::claim(false))
+            .set_payload_claim("role", jwt::claim(std::string("user")))
             .set_payload_claim("is_active", jwt::claim(true))
             .set_id("non-numeric-sub-jti")
             .sign(jwt::algorithm::hs256{

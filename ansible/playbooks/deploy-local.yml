@@ -24,9 +24,10 @@
 #
 # The demo/fixture data from seed/ is deliberately NOT loaded here: a
 # persistent deployment starts with an empty database and no users. Create the
-# first account through POST /register and promote it with
+# first account through POST /register and make it a super admin by direct SQL
+# (there is intentionally no HTTP endpoint for this):
 #   podman exec drogon-postgres psql -U postgres -d vote \
-#     -c "UPDATE users SET is_admin = TRUE WHERE username = '<name>'"
+#     -c "UPDATE users SET role = 'super_admin' WHERE username = '<name>'"
 #
 # Use deploy-local-test.yml for an ephemeral deployment intended for integration
 # testing (the database is reset on every (re)deploy).

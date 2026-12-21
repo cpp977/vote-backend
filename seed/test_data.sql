@@ -21,11 +21,11 @@ VALUES (
 );
 
 -- ---------------------------------------------------------------------------
--- Admin test user (password: 12345678, hashed with argon2id).
--- Flagged as admin (is_admin = TRUE) so that admin-only endpoints can be
--- exercised end-to-end once they are added.
+-- Super-admin test user (password: 12345678, hashed with argon2id).
+-- The global fixture uses this identity for ordinary authenticated requests,
+-- user administration, and maintenance-window administration.
 -- ---------------------------------------------------------------------------
-INSERT INTO users (username, email, password_hash, birth_year, gender, nationality, is_admin)
+INSERT INTO users (username, email, password_hash, birth_year, gender, nationality, role)
 VALUES (
   'Admin',
   'admin@example.com',
@@ -33,7 +33,22 @@ VALUES (
   1985,
   'w',
   'US',
-  TRUE
+  'super_admin'
+);
+
+-- ---------------------------------------------------------------------------
+-- Question-admin test user (same well-known password). This identity has
+-- question-moderation privileges but no user or maintenance administration.
+-- ---------------------------------------------------------------------------
+INSERT INTO users (username, email, password_hash, birth_year, gender, nationality, role)
+VALUES (
+  'QuestionAdmin',
+  'question-admin@example.com',
+  '$argon2id$v=19$m=65536,t=2,p=1$7IwaKiaTuSf8MV6JOC/InA$KPZSbQabGbDdhRz1JtzjWUk4wokot/5PebP8xmP/nzQ',
+  1988,
+  'd',
+  'DE',
+  'question_admin'
 );
 
 -- ---------------------------------------------------------------------------

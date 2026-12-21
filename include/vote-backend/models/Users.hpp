@@ -52,7 +52,7 @@ class Users
         static const std::string _nationality;
         static const std::string _created_at;
         static const std::string _updated_at;
-        static const std::string _is_admin;
+        static const std::string _role;
     };
 
     static const int primaryKeyNumber;
@@ -125,11 +125,11 @@ class Users
     const std::shared_ptr<::trantor::Date> &getUpdatedAt() const noexcept;
     void setUpdatedAt(const ::trantor::Date &pUpdatedAt) noexcept;
 
-    /**  For column is_admin  */
-    const bool &getValueOfIsAdmin() const noexcept;
-    const std::shared_ptr<bool> &getIsAdmin() const noexcept;
-    void setIsAdmin(const bool &pIsAdmin) noexcept;
-    void setIsAdmin(bool &&pIsAdmin) noexcept;
+    /**  For column role  */
+    const std::string &getValueOfRole() const noexcept;
+    const std::shared_ptr<std::string> &getRole() const noexcept;
+    void setRole(const std::string &pRole) noexcept;
+    void setRole(std::string &&pRole) noexcept;
 
     static size_t getColumnNumber() noexcept {  return 10;  }
     static const std::string &getColumnName(size_t index) noexcept(false);
@@ -160,7 +160,7 @@ class Users
     std::shared_ptr<std::string> nationality_;
     std::shared_ptr<::trantor::Date> createdAt_;
     std::shared_ptr<::trantor::Date> updatedAt_;
-    std::shared_ptr<bool> isAdmin_;
+    std::shared_ptr<std::string> role_;
     struct MetaData
     {
         const std::string colName_;
@@ -237,7 +237,7 @@ class Users
         {
             needSelection=true;
         }
-        sql += "is_admin,";
+        sql += "role,";
         ++parametersCount;
         needSelection=true;
         if(parametersCount > 0)
