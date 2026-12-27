@@ -62,6 +62,10 @@ vote_backend_rejected_answer_submissions_retention_days: 30
 # window an administrator is currently looking at is never affected: only rows
 # whose ends_at is already in the past by the retention period are removed.
 vote_backend_maintenance_windows_retention_days: 30
+# Approved questions have their submitted_by anonymized (set to NULL) once
+# they are this many days old, measured from reviewed_at (or created_at for
+# seed/admin-created content that was never reviewed).
+vote_backend_approved_questions_anonymize_days: 30
 vote_backend_db_maintenance_schedule: daily
 
 # db backup (roles/db-backup): logical backup via pg_dump custom format,

@@ -63,6 +63,13 @@ ping_hc "/start"
 run_task "cleanup_rejected_questions" \
     "DELETE FROM questions WHERE submission_status = 'rejected' AND reviewed_at < now() - interval '${DB_MAINTENANCE_RETENTION_DAYS} days';"
 
+# Anonymize approved questions: null out submitted_by once the question is
+# old enough. Age is measured from reviewed_at (when an admin approved it),
+# falling back to created_at for seed/admin-created content that was never
+# reviewed. Only touches rows that still have a submitted_by value.
+run_task "anonymize_approved_questions" \
+    "UPDATE questions SET submitted_by = NULL WHERE submission_status = 'approved' AND COALESCE(reviewed_at, created_at) < now() - interval '${DB_MAINTENANCE_ANONYMIZE_DAYS} days' AND submitted_by IS NOT NULL;"
+
 run_task "cleanup_rejected_answer_submissions" \
     "DELETE FROM answer_submissions WHERE submission_status = 'rejected' AND reviewed_at < now() - interval '${DB_MAINTENANCE_ANSWER_RETENTION_DAYS} days';"
 

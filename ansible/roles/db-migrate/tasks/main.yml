@@ -428,6 +428,7 @@
       - "{{ vote_backend_db_name }}"
       - -c
       - "GRANT SELECT, DELETE ON questions, answer_submissions, maintenance_windows TO {{ vote_backend_db_maintenance_user }}"
+      - "GRANT UPDATE (submitted_by) ON questions TO {{ vote_backend_db_maintenance_user }}"
   changed_when: true
   no_log: true
   tags: [migrate]
